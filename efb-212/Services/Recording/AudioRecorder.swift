@@ -3,13 +3,13 @@
 //  efb-212
 //
 //  AVAudioEngine-based cockpit audio recorder with dual output:
-//  1. AAC file write for archival recording
-//  2. PCM buffer streaming to transcription service via callback
+//  1. AAC file write for archival recording (legacy path)
+//  2. PCM buffer streaming to chunked WAV recorder / transcription service
 //
-//  Handles audio session configuration for background recording,
-//  interruption recovery (phone call, Siri), and headphone disconnect.
-//
-//  Design source: SFR CockpitAudioEngine pattern, adapted for iOS 26.
+//  Handles audio session configuration (.default mode to avoid .voiceChat
+//  sample-rate locking and AEC/AGC on cockpit/ATC audio), external USB-C
+//  route preference, iOS 26 activation ordering, interruption recovery, and
+//  route change resilience.
 //
 
 import AVFoundation
@@ -18,6 +18,53 @@ import os
 #if canImport(UIKit)
 import UIKit
 #endif
+
+// MARK: - Input Route Info
+
+/// Describes the active audio input route for cockpit UI status badges.
+struct AudioInputRouteInfo: Sendable, Equatable, Codable {
+    let portName: String
+    let portType: String
+    let isExternal: Bool
+
+    static let unknown = AudioInputRouteInfo(
+        portName: "Built-In Microphone",
+        portType: AVAudioSession.Port.builtInMic.rawValue,
+        isExternal: false
+    )
+
+    static func isExternalPortType(_ portType: String) -> Bool {
+        let externalTypes: Set<String> = [
+            AVAudioSession.Port.usbAudio.rawValue,
+            AVAudioSession.Port.headsetMic.rawValue,
+            AVAudioSession.Port.lineIn.rawValue,
+            AVAudioSession.Port.bluetoothHFP.rawValue,
+            AVAudioSession.Port.bluetoothLE.rawValue,
+            AVAudioSession.Port.carAudio.rawValue
+        ]
+        return externalTypes.contains(portType)
+    }
+
+    /// Deterministic priority ranking for input route selection (lower index = higher priority).
+    static func routePriority(for portType: String) -> Int {
+        switch portType {
+        case AVAudioSession.Port.usbAudio.rawValue: return 0
+        case AVAudioSession.Port.headsetMic.rawValue: return 1
+        case AVAudioSession.Port.lineIn.rawValue: return 2
+        case AVAudioSession.Port.bluetoothHFP.rawValue: return 3
+        case AVAudioSession.Port.bluetoothLE.rawValue: return 4
+        case AVAudioSession.Port.builtInMic.rawValue: return 5
+        default: return 6
+        }
+    }
+
+    /// Select the highest-priority input route from a candidate list.
+    static func selectBestCandidate(from candidates: [AudioInputRouteInfo]) -> AudioInputRouteInfo? {
+        candidates.min { lhs, rhs in
+            routePriority(for: lhs.portType) < routePriority(for: rhs.portType)
+        }
+    }
+}
 
 // MARK: - AudioRecorder Actor
 
@@ -29,13 +76,19 @@ actor AudioRecorder: AudioRecorderProtocol {
     private var outputFile: AVAudioFile?
     private var _isRecording = false
     private var _audioLevel: Float = -160  // dBFS silence floor
+    private var _currentInputRoute: AudioInputRouteInfo = .unknown
     private var flightID: UUID?
+    private var activeProfile: AudioQualityProfile = .standard
+    private var isStreamOnlyMode = false
 
-    /// Callback for streaming PCM buffers to transcription service (Plan 03 wiring point).
+    /// Callback for streaming PCM buffers to chunked WAV writer / transcription service.
     var onBufferAvailable: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?
 
     /// Callback for gap markers on interruptions.
     var onInterruptionGap: (@Sendable (InterruptionGapReason) -> Void)?
+
+    /// Callback when the active input audio route changes (e.g., USB-C dongle plugged/unplugged).
+    var onRouteChange: (@Sendable (AudioInputRouteInfo) -> Void)?
 
     // Notification observers
     private var interruptionObserver: (any NSObjectProtocol)?
@@ -47,68 +100,129 @@ actor AudioRecorder: AudioRecorderProtocol {
 
     // MARK: - Callback Setters
 
-    /// Set the buffer streaming callback (called from RecordingCoordinator wiring).
+    /// Set the buffer streaming callback.
     func setOnBufferAvailable(_ callback: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?) {
         onBufferAvailable = callback
     }
 
-    /// Set the interruption gap callback (called from RecordingCoordinator wiring).
+    /// Set the interruption gap callback.
     func setOnInterruptionGap(_ callback: (@Sendable (InterruptionGapReason) -> Void)?) {
         onInterruptionGap = callback
+    }
+
+    /// Set the route change callback.
+    func setOnRouteChange(_ callback: (@Sendable (AudioInputRouteInfo) -> Void)?) {
+        onRouteChange = callback
     }
 
     // MARK: - AudioRecorderProtocol
 
     var isRecording: Bool { _isRecording }
     var audioLevel: Float { _audioLevel }
+    var currentInputRoute: AudioInputRouteInfo { _currentInputRoute }
+
+    // MARK: - Permission
+
+    /// Request microphone permission using the modern iOS 17+/26+ AVAudioApplication API.
+    static func requestRecordPermission() async -> Bool {
+        await withCheckedContinuation { continuation in
+            AVAudioApplication.requestRecordPermission { granted in
+                continuation.resume(returning: granted)
+            }
+        }
+    }
+
+    // MARK: - Route Inspection
+
+    /// Configure audio session briefly (without starting capture) to probe connected USB/wired input routes.
+    @discardableResult
+    func probeInputRoute(profile: AudioQualityProfile = .standard) -> AudioInputRouteInfo {
+        do {
+            try configureAudioSession(profile: profile)
+        } catch {
+            logger.debug("Probe audio session config skipped: \(error.localizedDescription)")
+        }
+        let info = Self.readCurrentInputRoute(from: AVAudioSession.sharedInstance())
+        _currentInputRoute = info
+        return info
+    }
 
     // MARK: - Start Recording
 
     func startRecording(flightID: UUID, profile: AudioQualityProfile, outputURL: URL) async throws {
+        try await startCapture(flightID: flightID, profile: profile, legacyAACURL: outputURL)
+    }
+
+    /// Start streaming audio buffers without writing a monolithic AAC file (used by ChunkedWAVRecorder).
+    func startStreamingRecording(flightID: UUID, profile: AudioQualityProfile = .standard) async throws {
+        try await startCapture(flightID: flightID, profile: profile, legacyAACURL: nil)
+    }
+
+    private func startCapture(flightID: UUID, profile: AudioQualityProfile, legacyAACURL: URL?) async throws {
         self.flightID = flightID
+        self.activeProfile = profile
+        self.isStreamOnlyMode = (legacyAACURL == nil)
 
-        // Create recordings directory if needed
-        let recordingDir = outputURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true)
+        if let outputURL = legacyAACURL {
+            let recordingDir = outputURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true)
+        }
 
-        // Configure audio session for background recording
+        // Configure audio session for background cockpit recording
         try configureAudioSession(profile: profile)
 
-        // Create audio engine
+        // Create audio engine and verify hardware input availability
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let recordingFormat = inputNode.outputFormat(forBus: 0)
 
-        // Guard channel count > 0 to prevent crash on simulator (SFR pattern)
         guard recordingFormat.channelCount > 0 else {
             logger.warning("No audio input available (channelCount == 0). Skipping audio recording.")
             throw EFBError.audioSessionFailed(underlying: AudioRecorderError.noAudioInput)
         }
 
-        // Create AAC output file
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: profile.sampleRate,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: profile.bitRate
-        ]
-        let file = try AVAudioFile(forWriting: outputURL, settings: outputSettings)
-        outputFile = file
+        var file: AVAudioFile?
+        if let outputURL = legacyAACURL {
+            let outputSettings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: profile.sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: profile.bitRate
+            ]
+            file = try AVAudioFile(forWriting: outputURL, settings: outputSettings)
+            outputFile = file
+        } else {
+            outputFile = nil
+        }
 
-        // Install tap: write to file AND stream to transcription callback
+        installInputTap(on: inputNode, format: recordingFormat, file: file)
+
+        engine.prepare()
+        try engine.start()
+        audioEngine = engine
+        _isRecording = true
+
+        let route = Self.readCurrentInputRoute(from: AVAudioSession.sharedInstance())
+        _currentInputRoute = route
+        onRouteChange?(route)
+
+        registerNotificationObservers()
+        logger.info("Audio recording started for flight \(flightID.uuidString) on route \(route.portName)")
+    }
+
+    private func installInputTap(on inputNode: AVAudioInputNode, format: AVAudioFormat, file: AVAudioFile?) {
         let bufferCallback = onBufferAvailable
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { [weak self] buffer, time in
-            // Write to AAC file
-            do {
-                try file.write(from: buffer)
-            } catch {
-                // Log but don't crash -- audio file write errors are recoverable
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, time in
+            if let file {
+                do {
+                    try file.write(from: buffer)
+                } catch {
+                    // Recoverable write error; chunked WAV path captures separately
+                }
             }
 
-            // Stream PCM buffer to transcription service
             bufferCallback?(buffer, time)
 
-            // Compute RMS for audio level meter
             guard let channelData = buffer.floatChannelData else { return }
             let channelDataValue = channelData.pointee
             let frameLength = Int(buffer.frameLength)
@@ -122,24 +236,10 @@ actor AudioRecorder: AudioRecorderProtocol {
             let rms = sqrtf(sum / Float(frameLength))
             let dBFS = rms > 0 ? 20 * log10f(rms) : -160
 
-            // Update audio level (actor-isolated property updated from nonisolated context)
-            // Use a Task to hop back to actor isolation
             Task { [weak self] in
                 await self?.updateAudioLevel(dBFS)
             }
         }
-
-        // Prepare and start engine
-        engine.prepare()
-        try engine.start()
-        audioEngine = engine
-
-        _isRecording = true
-
-        // Register interruption and route change observers
-        registerNotificationObservers()
-
-        logger.info("Audio recording started for flight \(flightID.uuidString)")
     }
 
     // MARK: - Stop Recording
@@ -147,22 +247,19 @@ actor AudioRecorder: AudioRecorderProtocol {
     func stopRecording() async -> URL? {
         guard _isRecording else { return nil }
 
-        // Remove tap and stop engine
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
 
         _isRecording = false
+        _audioLevel = -160
         isPausedByInterruption = false
 
-        // Remove notification observers
         removeNotificationObservers()
 
-        // Close output file and capture URL
         let fileURL = outputFile?.url
         outputFile = nil
 
-        // Deactivate audio session
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
         logger.info("Audio recording stopped")
@@ -178,34 +275,90 @@ actor AudioRecorder: AudioRecorderProtocol {
     }
 
     func resumeRecording() async throws {
-        guard _isRecording, let engine = audioEngine else { return }
+        guard _isRecording else { return }
 
-        // Reconfigure audio session before restarting
-        try AVAudioSession.sharedInstance().setActive(true)
+        try configureAudioSession(profile: activeProfile)
 
-        try engine.start()
+        if let engine = audioEngine {
+            if !engine.isRunning {
+                engine.prepare()
+                try engine.start()
+            }
+        }
         isPausedByInterruption = false
-        logger.info("Audio recording resumed")
+        let route = Self.readCurrentInputRoute(from: AVAudioSession.sharedInstance())
+        _currentInputRoute = route
+        onRouteChange?(route)
+        logger.info("Audio recording resumed on route \(route.portName)")
     }
 
     // MARK: - Audio Session Configuration
 
     private func configureAudioSession(profile: AudioQualityProfile) throws {
         let session = AVAudioSession.sharedInstance()
+
+        // Use .default mode, not .voiceChat: voice-processing I/O locks the hardware to
+        // its own sample rate, applies AEC/AGC, and degrades aviation radio intelligibility.
         try session.setCategory(
             .playAndRecord,
-            mode: .voiceChat,
+            mode: .default,
             options: [
-                .allowBluetooth,
+                .allowBluetoothHFP,
                 .allowBluetoothA2DP,
                 .defaultToSpeaker,
                 .mixWithOthers
             ]
         )
-        try session.setPreferredSampleRate(profile.sampleRate)
-        try session.setPreferredIOBufferDuration(0.05)  // 50ms buffer
-        try session.setPreferredInputNumberOfChannels(1)  // mono
+        try? session.setPreferredSampleRate(profile.sampleRate)
+        try? session.setPreferredIOBufferDuration(0.05)  // 50ms buffer
+
+        // Select best external input before activating
+        Self.selectBestInput(on: session)
+
+        // Activate BEFORE requesting preferredInputNumberOfChannels (prevents iOS 26 paramErr -50)
         try session.setActive(true)
+
+        if session.maximumInputNumberOfChannels >= 1 {
+            try? session.setPreferredInputNumberOfChannels(1)
+        }
+    }
+
+    /// Prefer external USB/wired intercom adapter inputs over the built-in microphone.
+    private static func selectBestInput(on session: AVAudioSession) {
+        guard let inputs = session.availableInputs, !inputs.isEmpty else { return }
+
+        let candidates = inputs.map { desc in
+            AudioInputRouteInfo(
+                portName: desc.portName,
+                portType: desc.portType.rawValue,
+                isExternal: AudioInputRouteInfo.isExternalPortType(desc.portType.rawValue)
+            )
+        }
+        guard let best = AudioInputRouteInfo.selectBestCandidate(from: candidates),
+              let match = inputs.first(where: { $0.portType.rawValue == best.portType && $0.portName == best.portName }) else {
+            return
+        }
+        try? session.setPreferredInput(match)
+    }
+
+    private static func readCurrentInputRoute(from session: AVAudioSession) -> AudioInputRouteInfo {
+        if let activeInput = session.currentRoute.inputs.first {
+            let portType = activeInput.portType.rawValue
+            return AudioInputRouteInfo(
+                portName: activeInput.portName,
+                portType: portType,
+                isExternal: AudioInputRouteInfo.isExternalPortType(portType)
+            )
+        }
+        if let preferred = session.preferredInput {
+            let portType = preferred.portType.rawValue
+            return AudioInputRouteInfo(
+                portName: preferred.portName,
+                portType: portType,
+                isExternal: AudioInputRouteInfo.isExternalPortType(portType)
+            )
+        }
+        return .unknown
     }
 
     // MARK: - Audio Level Update
@@ -217,9 +370,9 @@ actor AudioRecorder: AudioRecorderProtocol {
     // MARK: - Notification Observers
 
     private func registerNotificationObservers() {
+        removeNotificationObservers()
         let center = NotificationCenter.default
 
-        // Interruption handling (phone call, Siri)
         interruptionObserver = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
@@ -230,7 +383,6 @@ actor AudioRecorder: AudioRecorderProtocol {
             }
         }
 
-        // Route change handling (headphone disconnect)
         routeChangeObserver = center.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(),
@@ -242,8 +394,6 @@ actor AudioRecorder: AudioRecorderProtocol {
         }
 
         #if canImport(UIKit)
-        // Fallback resume on app becoming active (per SFR pattern: not all interruptions
-        // have a matching end notification)
         didBecomeActiveObserver = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
@@ -258,16 +408,16 @@ actor AudioRecorder: AudioRecorderProtocol {
 
     private func removeNotificationObservers() {
         let center = NotificationCenter.default
-        if let observer = interruptionObserver {
-            center.removeObserver(observer)
+        if let obs = interruptionObserver {
+            center.removeObserver(obs)
             interruptionObserver = nil
         }
-        if let observer = routeChangeObserver {
-            center.removeObserver(observer)
+        if let obs = routeChangeObserver {
+            center.removeObserver(obs)
             routeChangeObserver = nil
         }
-        if let observer = didBecomeActiveObserver {
-            center.removeObserver(observer)
+        if let obs = didBecomeActiveObserver {
+            center.removeObserver(obs)
             didBecomeActiveObserver = nil
         }
     }
@@ -281,20 +431,18 @@ actor AudioRecorder: AudioRecorderProtocol {
 
         switch type {
         case .began:
-            // Phone call, Siri -- pause recording, insert gap marker
             logger.info("Audio interruption began")
             await pauseRecording()
             isPausedByInterruption = true
             onInterruptionGap?(.phoneCall)
 
         case .ended:
-            // Auto-resume if system says it's safe
-            logger.info("Audio interruption ended")
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume) {
-                    try? await resumeRecording()
-                }
+            logger.info("Audio interruption ended -- attempting automatic resume")
+            let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+            if options.contains(.shouldResume) || isPausedByInterruption {
+                try? await resumeRecording()
+                onInterruptionGap?(.other("interruption_resumed"))
             }
 
         @unknown default:
@@ -309,19 +457,32 @@ actor AudioRecorder: AudioRecorderProtocol {
               let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
 
-        if reason == .oldDeviceUnavailable {
-            // Headphone disconnect -- audio continues via built-in mic per .defaultToSpeaker
-            logger.info("Audio route change: headphone disconnected")
-            onInterruptionGap?(.headphoneDisconnect)
+        switch reason {
+        case .oldDeviceUnavailable, .newDeviceAvailable, .override, .categoryChange:
+            let session = AVAudioSession.sharedInstance()
+            Self.selectBestInput(on: session)
+            let updatedRoute = Self.readCurrentInputRoute(from: session)
+            _currentInputRoute = updatedRoute
+            onRouteChange?(updatedRoute)
+
+            if reason == .oldDeviceUnavailable {
+                logger.info("Audio route disconnected -- active route now \(updatedRoute.portName)")
+                onInterruptionGap?(.headphoneDisconnect)
+            } else {
+                logger.info("Audio route changed (\(reason.rawValue)) -- active route now \(updatedRoute.portName)")
+            }
+
+            if _isRecording, let engine = audioEngine, !engine.isRunning {
+                try? await resumeRecording()
+            }
+        default:
+            break
         }
     }
 
     // MARK: - Did Become Active Fallback
 
     private func handleDidBecomeActive() async {
-        // Fallback: if recording was paused by interruption and the end notification
-        // never arrived (Apple docs: "there is no guarantee"), attempt resume when
-        // app returns to foreground
         guard isPausedByInterruption else { return }
         logger.info("App became active with paused recording -- attempting resume")
         try? await resumeRecording()

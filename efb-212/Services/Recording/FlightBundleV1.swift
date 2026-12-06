@@ -1,0 +1,642 @@
+//
+//  FlightBundleV1.swift
+//  efb-212
+//
+//  OpenEFB Capture Bundle v1 canonical layout, writer, reader, SHA-256 verification,
+//  and sfr-pi compatibility importer.
+//
+
+import CryptoKit
+import Foundation
+import os
+
+// MARK: - Canonical Bundle v1 Models
+
+nonisolated enum BundleSource: String, Codable, Sendable, Equatable {
+    case iphone
+    case pi
+}
+
+nonisolated struct BundleManifestV1: Codable, Sendable, Equatable {
+    let schemaVersion: Int
+    let flightID: UUID
+    let sessionID: String
+    let source: BundleSource
+    let startedAtUTC: String
+    var endedAtUTC: String?
+    let timeTrusted: Bool
+    var hasGPS: Bool
+    var aircraftTail: String?
+    var sealed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case flightID = "flight_id"
+        case sessionID = "session_id"
+        case source
+        case startedAtUTC = "started_at_utc"
+        case endedAtUTC = "ended_at_utc"
+        case timeTrusted = "time_trusted"
+        case hasGPS = "has_gps"
+        case aircraftTail = "aircraft_tail"
+        case sealed
+    }
+}
+
+nonisolated struct BundleProtocolV1: Codable, Sendable, Equatable {
+    let rate: Int
+    let channels: Int
+    let sampwidth: Int
+    let chunkS: Int
+
+    static let standard = BundleProtocolV1(rate: 16_000, channels: 1, sampwidth: 2, chunkS: 60)
+
+    enum CodingKeys: String, CodingKey {
+        case rate
+        case channels
+        case sampwidth
+        case chunkS = "chunk_s"
+    }
+}
+
+nonisolated struct ChunkReceiptV1: Codable, Sendable, Equatable {
+    let bytes: Int64
+    let frames: Int64
+    let sha256: String
+    let startedUTC: String
+    let endedUTC: String
+    var salvaged: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case bytes
+        case frames
+        case sha256
+        case startedUTC = "started_utc"
+        case endedUTC = "ended_utc"
+        case salvaged
+    }
+}
+
+nonisolated struct BundleEventRecord: Codable, Sendable, Equatable {
+    let timestampUTC: String
+    let eventType: String
+    let detail: String
+
+    enum CodingKeys: String, CodingKey {
+        case timestampUTC = "timestamp_utc"
+        case eventType = "event_type"
+        case detail
+    }
+}
+
+nonisolated struct BundleFileEntry: Codable, Sendable, Equatable {
+    let name: String
+    let bytes: Int64
+    let sha256: String
+}
+
+nonisolated struct VerifiedChunkInfo: Sendable, Equatable {
+    let fileName: String
+    let fileURL: URL
+    let receipt: ChunkReceiptV1?
+    let frames: Int64
+    let bytes: Int64
+    let sha256: String
+    let receiptVerified: Bool
+}
+
+nonisolated struct LoadedFlightBundle: Sendable {
+    let directoryURL: URL
+    let manifest: BundleManifestV1
+    let audioProtocol: BundleProtocolV1
+    let chunks: [VerifiedChunkInfo]
+    let trackPoints: [TrackPointRecord]
+    let phaseMarkers: [PhaseMarkerRecord]
+    let events: [BundleEventRecord]
+    let files: [BundleFileEntry]
+    let totalAudioDurationSeconds: TimeInterval
+    let totalBytes: Int64
+}
+
+nonisolated enum FlightBundleError: LocalizedError, Sendable, Equatable {
+    case directoryNotFound(String)
+    case invalidManifest(String)
+    case checksumMismatch(fileName: String, expected: String, actual: String)
+    case noAudioChunks(String)
+    case invalidWAVHeader(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .directoryNotFound(let path):
+            return "Flight bundle directory not found: \(path)"
+        case .invalidManifest(let detail):
+            return "Invalid bundle manifest: \(detail)"
+        case .checksumMismatch(let fileName, let expected, let actual):
+            return "SHA-256 mismatch for \(fileName): expected \(expected), got \(actual)"
+        case .noAudioChunks(let sessionID):
+            return "No valid audio chunks in bundle \(sessionID)"
+        case .invalidWAVHeader(let name):
+            return "Invalid WAV header in \(name)"
+        }
+    }
+}
+
+// MARK: - Date & Hashing Helpers
+
+nonisolated enum BundleFormatting {
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        return f
+    }()
+
+    private static let isoFormatterBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        return f
+    }()
+
+    private static let folderFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        return f
+    }()
+
+    static func utcString(from date: Date) -> String {
+        isoFormatterWithFractional.string(from: date)
+    }
+
+    static func parseUTC(_ string: String) -> Date? {
+        isoFormatterWithFractional.date(from: string) ?? isoFormatterBasic.date(from: string)
+    }
+
+    static func sessionFolderName(date: Date = Date(), deviceShortID: String) -> String {
+        let cleanID = deviceShortID
+            .lowercased()
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" }
+        let suffix = cleanID.isEmpty ? "ios" : String(cleanID.prefix(12))
+        return "\(folderFormatter.string(from: date))-\(suffix)"
+    }
+
+    static func sha256Hex(fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let data = try handle.read(upToCount: 65_536) ?? Data()
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sha256Hex(data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func atomicWrite(_ data: Data, to destinationURL: URL) throws {
+        let tempURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        try data.write(to: tempURL, options: .atomic)
+        if let fd = openForFsync(tempURL) {
+            fsync(fd)
+            close(fd)
+        }
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: tempURL)
+        } else {
+            try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+        }
+    }
+
+    static func appendLineAndFsync(_ data: Data, to fileURL: URL) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: fileURL.path) {
+            fm.createFile(atPath: fileURL.path, contents: nil)
+        }
+        let handle = try FileHandle(forUpdating: fileURL)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        var line = data
+        line.append(0x0A) // \n
+        try handle.write(contentsOf: line)
+        try handle.synchronize()
+    }
+
+    private static func openForFsync(_ url: URL) -> Int32? {
+        let fd = open(url.path, O_RDONLY)
+        return fd >= 0 ? fd : nil
+    }
+}
+
+// MARK: - FlightBundleWriter
+
+actor FlightBundleWriter {
+
+    nonisolated let bundleURL: URL
+    nonisolated let sessionID: String
+    nonisolated let flightID: UUID
+    private(set) var manifest: BundleManifestV1
+    nonisolated let audioProtocol: BundleProtocolV1
+
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+
+    private let prettyEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+
+    init(
+        rootDirectory: URL,
+        flightID: UUID = UUID(),
+        sessionID: String? = nil,
+        source: BundleSource = .iphone,
+        startedAt: Date = Date(),
+        timeTrusted: Bool = true,
+        hasGPS: Bool = false,
+        aircraftTail: String? = nil,
+        audioProtocol: BundleProtocolV1 = .standard
+    ) throws {
+        let resolvedSessionID = sessionID ?? BundleFormatting.sessionFolderName(
+            date: startedAt,
+            deviceShortID: String(flightID.uuidString.prefix(8))
+        )
+        let dirURL = rootDirectory.appendingPathComponent(resolvedSessionID, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        self.bundleURL = dirURL
+        self.sessionID = resolvedSessionID
+        self.flightID = flightID
+        self.audioProtocol = audioProtocol
+        self.manifest = BundleManifestV1(
+            schemaVersion: 1,
+            flightID: flightID,
+            sessionID: resolvedSessionID,
+            source: source,
+            startedAtUTC: BundleFormatting.utcString(from: startedAt),
+            endedAtUTC: nil,
+            timeTrusted: timeTrusted,
+            hasGPS: hasGPS,
+            aircraftTail: aircraftTail,
+            sealed: false
+        )
+
+        try persistProtocol()
+        try persistManifest()
+    }
+
+    func appendTrackPoint(_ point: TrackPointRecord) throws {
+        if !manifest.hasGPS {
+            manifest.hasGPS = true
+            try persistManifest()
+        }
+        let data = try encoder.encode(point)
+        try BundleFormatting.appendLineAndFsync(data, to: bundleURL.appendingPathComponent("track.jsonl"))
+    }
+
+    func appendPhaseMarker(_ marker: PhaseMarkerRecord) throws {
+        let data = try encoder.encode(marker)
+        try BundleFormatting.appendLineAndFsync(data, to: bundleURL.appendingPathComponent("phases.jsonl"))
+    }
+
+    func appendEvent(type: String, detail: String, at timestamp: Date = Date()) throws {
+        let record = BundleEventRecord(
+            timestampUTC: BundleFormatting.utcString(from: timestamp),
+            eventType: type,
+            detail: detail
+        )
+        let data = try encoder.encode(record)
+        try BundleFormatting.appendLineAndFsync(data, to: bundleURL.appendingPathComponent("events.jsonl"))
+    }
+
+    func seal(endedAt: Date = Date()) throws {
+        manifest.endedAtUTC = BundleFormatting.utcString(from: endedAt)
+        manifest.sealed = true
+        try persistManifest()
+    }
+
+    private func persistManifest() throws {
+        let data = try prettyEncoder.encode(manifest)
+        try BundleFormatting.atomicWrite(data, to: bundleURL.appendingPathComponent("manifest.json"))
+    }
+
+    private func persistProtocol() throws {
+        let data = try prettyEncoder.encode(audioProtocol)
+        try BundleFormatting.atomicWrite(data, to: bundleURL.appendingPathComponent("protocol.json"))
+    }
+}
+
+// MARK: - FlightBundleReader
+
+nonisolated struct FlightBundleReader: Sendable {
+
+    private static let logger = Logger(subsystem: "quartermint.efb-212", category: "FlightBundleReader")
+
+    private static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
+    /// Default bundles storage root in App Documents (`Documents/FlightBundles`).
+    static func defaultBundlesDirectory() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("FlightBundles", isDirectory: true)
+    }
+
+    /// Read and verify a Capture Bundle v1 or sfr-pi session directory.
+    /// - Parameters:
+    ///   - bundleURL: Session directory URL.
+    ///   - verifyChecksums: When true (default), computes SHA-256 of every chunk with a `.done.json` receipt and throws `checksumMismatch` on mismatch.
+    static func read(bundleURL: URL, verifyChecksums: Bool = true) throws -> LoadedFlightBundle {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: bundleURL.path, isDirectory: &isDir), isDir.boolValue else {
+            throw FlightBundleError.directoryNotFound(bundleURL.path)
+        }
+
+        // Load protocol.json if present; fall back to standard 16 kHz mono s16 PCM
+        let protocolURL = bundleURL.appendingPathComponent("protocol.json")
+        let audioProtocol: BundleProtocolV1
+        if fm.fileExists(atPath: protocolURL.path) {
+            let data = try Data(contentsOf: protocolURL)
+            audioProtocol = try JSONDecoder().decode(BundleProtocolV1.self, from: data)
+        } else {
+            audioProtocol = .standard
+        }
+
+        // Enumerate directory items (ignoring hidden files & orphaned .part files)
+        let contents = try fm.contentsOfDirectory(
+            at: bundleURL,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        let wavURLs = contents
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        var verifiedChunks: [VerifiedChunkInfo] = []
+        var totalFrames: Int64 = 0
+
+        for wavURL in wavURLs {
+            let attrs = try fm.attributesOfItem(atPath: wavURL.path)
+            let fileBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let receiptURL = bundleURL.appendingPathComponent("\(wavURL.lastPathComponent).done.json")
+
+            var receipt: ChunkReceiptV1?
+            if fm.fileExists(atPath: receiptURL.path) {
+                let receiptData = try Data(contentsOf: receiptURL)
+                receipt = try JSONDecoder().decode(ChunkReceiptV1.self, from: receiptData)
+            }
+
+            let actualSHA = try BundleFormatting.sha256Hex(fileURL: wavURL)
+            var receiptVerified = false
+            if let receipt {
+                if verifyChecksums && receipt.sha256.lowercased() != actualSHA.lowercased() {
+                    throw FlightBundleError.checksumMismatch(
+                        fileName: wavURL.lastPathComponent,
+                        expected: receipt.sha256,
+                        actual: actualSHA
+                    )
+                }
+                receiptVerified = (receipt.sha256.lowercased() == actualSHA.lowercased())
+            }
+
+            // Compute frame count from actual WAV file bytes (handles truncated/power-cut Pi WAVs safely)
+            let bytesPerFrame = Int64(max(1, audioProtocol.channels * audioProtocol.sampwidth))
+            let payloadBytes = max(Int64(0), fileBytes - 44)
+            let computedFrames = payloadBytes / bytesPerFrame
+            let frames = receipt?.frames ?? computedFrames
+
+            totalFrames += frames
+            verifiedChunks.append(
+                VerifiedChunkInfo(
+                    fileName: wavURL.lastPathComponent,
+                    fileURL: wavURL,
+                    receipt: receipt,
+                    frames: frames,
+                    bytes: fileBytes,
+                    sha256: actualSHA,
+                    receiptVerified: receiptVerified
+                )
+            )
+        }
+
+        // Parse optional JSONL streams
+        let trackPoints: [TrackPointRecord] = try readJSONL(
+            at: bundleURL.appendingPathComponent("track.jsonl")
+        )
+        let phaseMarkers: [PhaseMarkerRecord] = try readJSONL(
+            at: bundleURL.appendingPathComponent("phases.jsonl")
+        )
+        let events: [BundleEventRecord] = try readJSONL(
+            at: bundleURL.appendingPathComponent("events.jsonl")
+        )
+
+        // Load manifest.json if present; synthesize Pi-compatible manifest when absent (sfr-pi fixture)
+        let manifestURL = bundleURL.appendingPathComponent("manifest.json")
+        let manifest: BundleManifestV1
+        if fm.fileExists(atPath: manifestURL.path) {
+            let data = try Data(contentsOf: manifestURL)
+            var decoded = try JSONDecoder().decode(BundleManifestV1.self, from: data)
+            if !trackPoints.isEmpty {
+                decoded.hasGPS = true
+            }
+            manifest = decoded
+        } else {
+            let sessionID = bundleURL.lastPathComponent
+            let startUTC = verifiedChunks.first?.receipt?.startedUTC
+                ?? BundleFormatting.utcString(from: Date())
+            let endUTC = verifiedChunks.last?.receipt?.endedUTC
+            manifest = BundleManifestV1(
+                schemaVersion: 1,
+                flightID: deterministicUUID(forSessionID: sessionID),
+                sessionID: sessionID,
+                source: .pi,
+                startedAtUTC: startUTC,
+                endedAtUTC: endUTC,
+                timeTrusted: false,
+                hasGPS: !trackPoints.isEmpty,
+                aircraftTail: nil,
+                sealed: !verifiedChunks.isEmpty && verifiedChunks.allSatisfy { $0.receipt != nil }
+            )
+        }
+
+        // Build complete regular-file inventory (excluding .part and hidden files) for sync protocol
+        var inventory: [BundleFileEntry] = []
+        var totalBytes: Int64 = 0
+        for itemURL in contents.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = itemURL.lastPathComponent
+            if name.hasSuffix(".part") || name.contains(".tmp-") {
+                continue
+            }
+            let values = try itemURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true else { continue }
+            let size = Int64(values.fileSize ?? 0)
+            let sha = try BundleFormatting.sha256Hex(fileURL: itemURL)
+            inventory.append(BundleFileEntry(name: name, bytes: size, sha256: sha))
+            totalBytes += size
+        }
+
+        let sampleRate = Double(max(1, audioProtocol.rate))
+        let totalDuration = Double(totalFrames) / sampleRate
+
+        return LoadedFlightBundle(
+            directoryURL: bundleURL,
+            manifest: manifest,
+            audioProtocol: audioProtocol,
+            chunks: verifiedChunks,
+            trackPoints: trackPoints,
+            phaseMarkers: phaseMarkers,
+            events: events,
+            files: inventory,
+            totalAudioDurationSeconds: totalDuration,
+            totalBytes: totalBytes
+        )
+    }
+
+    /// Stitch all verified WAV chunks in a bundle sequentially into one playable 16 kHz mono WAV file.
+    static func stitchChunksToWAV(bundleURL: URL, destinationURL: URL) throws -> TimeInterval {
+        let loaded = try read(bundleURL: bundleURL, verifyChecksums: true)
+        guard !loaded.chunks.isEmpty else {
+            throw FlightBundleError.noAudioChunks(loaded.manifest.sessionID)
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let tempURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
+
+        // Write placeholder 44-byte WAV header first
+        let placeholderHeader = makeWAVHeader(
+            dataByteCount: 0,
+            sampleRate: loaded.audioProtocol.rate,
+            channels: loaded.audioProtocol.channels,
+            bitsPerSample: loaded.audioProtocol.sampwidth * 8
+        )
+        try placeholderHeader.write(to: tempURL)
+
+        let outHandle = try FileHandle(forUpdating: tempURL)
+        defer { try? outHandle.close() }
+        try outHandle.seekToEnd()
+
+        var totalPCMBytes: UInt32 = 0
+        for chunk in loaded.chunks {
+            let inHandle = try FileHandle(forReadingFrom: chunk.fileURL)
+            defer { try? inHandle.close() }
+
+            let headerData = try inHandle.read(upToCount: 44) ?? Data()
+            guard headerData.count == 44,
+                  String(data: headerData.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+                  String(data: headerData.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+                throw FlightBundleError.invalidWAVHeader(chunk.fileName)
+            }
+
+            // Stream remaining PCM bytes in 64 KB blocks
+            while true {
+                let block = try inHandle.read(upToCount: 65_536) ?? Data()
+                if block.isEmpty { break }
+                try outHandle.write(contentsOf: block)
+                totalPCMBytes &+= UInt32(block.count)
+            }
+        }
+
+        // Patch final RIFF + data sizes in 44-byte header
+        try outHandle.seek(toOffset: 0)
+        let finalHeader = makeWAVHeader(
+            dataByteCount: totalPCMBytes,
+            sampleRate: loaded.audioProtocol.rate,
+            channels: loaded.audioProtocol.channels,
+            bitsPerSample: loaded.audioProtocol.sampwidth * 8
+        )
+        try outHandle.write(contentsOf: finalHeader)
+        try outHandle.synchronize()
+        try outHandle.close()
+
+        if fm.fileExists(atPath: destinationURL.path) {
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: destinationURL)
+        }
+
+        return loaded.totalAudioDurationSeconds
+    }
+
+    static func makeWAVHeader(
+        dataByteCount: UInt32,
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int
+    ) -> Data {
+        var header = Data(capacity: 44)
+        let byteRate = UInt32(sampleRate * channels * (bitsPerSample / 8))
+        let blockAlign = UInt16(channels * (bitsPerSample / 8))
+        let riffSize = UInt32(36) &+ dataByteCount
+
+        header.append(contentsOf: "RIFF".utf8)
+        header.appendLittleEndian(riffSize)
+        header.append(contentsOf: "WAVE".utf8)
+        header.append(contentsOf: "fmt ".utf8)
+        header.appendLittleEndian(UInt32(16))         // Subchunk1Size (PCM)
+        header.appendLittleEndian(UInt16(1))          // AudioFormat (1 = PCM)
+        header.appendLittleEndian(UInt16(channels))
+        header.appendLittleEndian(UInt32(sampleRate))
+        header.appendLittleEndian(byteRate)
+        header.appendLittleEndian(blockAlign)
+        header.appendLittleEndian(UInt16(bitsPerSample))
+        header.append(contentsOf: "data".utf8)
+        header.appendLittleEndian(dataByteCount)
+        return header
+    }
+
+    private static func readJSONL<T: Decodable>(at url: URL) throws -> [T] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        var items: [T] = []
+        for line in content.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
+            do {
+                items.append(try decoder.decode(T.self, from: data))
+            } catch {
+                logger.warning("Skipping malformed JSONL line in \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return items
+    }
+
+    /// Generate a stable UUIDv5-style identifier from a Pi session folder name so duplicate imports remain idempotent.
+    static func deterministicUUID(forSessionID sessionID: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data("openefb.session:\(sessionID)".utf8)))
+        var bytes: uuid_t = (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        )
+        bytes.6 = (bytes.6 & 0x0F) | 0x50 // version 5
+        bytes.8 = (bytes.8 & 0x3F) | 0x80 // RFC 4122 variant
+        return UUID(uuid: bytes)
+    }
+}
+
+nonisolated private extension Data {
+    mutating func appendLittleEndian<T: FixedWidthInteger>(_ value: T) {
+        var le = value.littleEndian
+        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+}
