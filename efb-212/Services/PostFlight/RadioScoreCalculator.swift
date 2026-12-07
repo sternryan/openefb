@@ -126,6 +126,20 @@ nonisolated struct RadioScoreCalculator: Sendable {
         )
     }()
 
+    private static let bareRunwayPostCorrectionRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let bareFlightLevelPostCorrectionRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^(\\s*,?\\s*)((?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d)",
+            options: [.caseInsensitive]
+        )
+    }()
+
     private static let bareNumericPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
@@ -418,17 +432,6 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 continue
             }
 
-            let tail = String(text[markerRange.upperBound...])
-            let tailNS = NSRange(tail.startIndex..<tail.endIndex, in: tail)
-            guard let bareMatch = bareNumericPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
-                  bareMatch.numberOfRanges >= 3,
-                  let wsNS = Range(bareMatch.range(at: 1), in: tail),
-                  let digitsRange = Range(bareMatch.range(at: 2), in: tail) else {
-                searchOffset = markerRange.upperBound
-                continue
-            }
-            let digits = String(tail[digitsRange])
-
             let prefix = text[..<markerRange.lowerBound]
             let sentencePrefix: Substring
             if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
@@ -448,6 +451,58 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
             let priorNS = NSRange(priorClause.startIndex..<priorClause.endIndex, in: priorClause)
 
+            let tail = String(text[markerRange.upperBound...])
+            let tailNS = NSRange(tail.startIndex..<tail.endIndex, in: tail)
+
+            let priorRunways = extractRunwayMentions(from: priorClause, regex: pilotRunwayRegex)
+            if let lastPriorRunway = priorRunways.last,
+               let runwayMatch = bareRunwayPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
+               runwayMatch.numberOfRanges >= 3,
+               let wsRange = Range(runwayMatch.range(at: 1), in: tail),
+               let designatorRange = Range(runwayMatch.range(at: 2), in: tail) {
+                let designator = String(tail[designatorRange])
+                let canonicalPrefix: String
+                switch lastPriorRunway.action {
+                case "takeoff": canonicalPrefix = "cleared for takeoff runway "
+                case "land": canonicalPrefix = "cleared to land runway "
+                case "hold_short": canonicalPrefix = "hold short of runway "
+                case "cross": canonicalPrefix = "cross runway "
+                case "line_up_and_wait": canonicalPrefix = "line up and wait runway "
+                default: canonicalPrefix = "runway "
+                }
+                let replacement = canonicalPrefix + designator
+                let replaceStartOffset = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
+                let replaceEndOffset = tail.distance(from: tail.startIndex, to: designatorRange.upperBound)
+                let startIdx = text.index(markerRange.upperBound, offsetBy: replaceStartOffset)
+                let endIdx = text.index(markerRange.upperBound, offsetBy: replaceEndOffset)
+                text.replaceSubrange(startIdx..<endIdx, with: replacement)
+                searchOffset = text.index(startIdx, offsetBy: replacement.count)
+                continue
+            }
+
+            if let flMatch = bareFlightLevelPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
+               flMatch.numberOfRanges >= 3,
+               let wsRange = Range(flMatch.range(at: 1), in: tail),
+               let flRange = Range(flMatch.range(at: 2), in: tail),
+               clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
+                let keyword = "maintain "
+                let wsCount = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
+                let flCount = tail.distance(from: flRange.lowerBound, to: flRange.upperBound)
+                let insertionPoint = text.index(markerRange.upperBound, offsetBy: wsCount)
+                text.insert(contentsOf: keyword, at: insertionPoint)
+                searchOffset = text.index(insertionPoint, offsetBy: keyword.count + flCount)
+                continue
+            }
+
+            guard let bareMatch = bareNumericPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
+                  bareMatch.numberOfRanges >= 3,
+                  let wsNS = Range(bareMatch.range(at: 1), in: tail),
+                  let digitsRange = Range(bareMatch.range(at: 2), in: tail) else {
+                searchOffset = markerRange.upperBound
+                continue
+            }
+            let digits = String(tail[digitsRange])
+
             var insertedKeyword: String?
             if digits.count == 4,
                clauseSquawkHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
@@ -463,7 +518,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 }
             } else if digits.count == 3,
                       clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
-                insertedKeyword = "flight level "
+                insertedKeyword = "maintain flight level "
             } else if clauseAltitudeHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
                 insertedKeyword = "maintain "
             }
@@ -858,12 +913,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
                         $0.action == baseAction
                             && $0.designator == expectedDesignator
                             && isMatchRefused(in: normalizedReply, matchRange: $0.range)
+                            && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
                     }
                 }
                 if expectedAction == "prohibit" {
                     return allReplyRunways.contains {
                         $0.designator == expectedDesignator
                             && isMatchRefused(in: normalizedReply, matchRange: $0.range)
+                            && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
                     }
                 }
                 return allReplyRunways.contains {

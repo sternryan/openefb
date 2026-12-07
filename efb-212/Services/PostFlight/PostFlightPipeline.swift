@@ -225,12 +225,12 @@ nonisolated enum PostFlightPipeline {
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
         expectedTranscriptRevision: Int64? = nil,
-        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
+        commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
-        try commitCriticalSection?(flightID) {}
+        try commitCriticalSection(flightID) {}
         switch locateSealedBundle(
             forFlightID: flightID,
             bundlesDirectory: bundlesDirectory,
@@ -289,13 +289,13 @@ nonisolated enum PostFlightPipeline {
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
         expectedTranscriptRevision: Int64? = nil,
-        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
+        commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         let flightID = bundle.manifest.flightID
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
-        try commitCriticalSection?(flightID) {}
+        try commitCriticalSection(flightID) {}
 
         let staged: StagedVerifiedBundle
         do {
@@ -369,12 +369,12 @@ nonisolated enum PostFlightPipeline {
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
         expectedTranscriptRevision: Int64? = nil,
-        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
+        commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
-        try commitCriticalSection?(flightID) {}
+        try commitCriticalSection(flightID) {}
 
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
@@ -421,7 +421,7 @@ nonisolated enum PostFlightPipeline {
         tempDir: URL,
         diarizer: (any DiarizationProvider)?,
         noisePreprocessor: NoisePreprocessor?,
-        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)?,
+        commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
@@ -487,11 +487,7 @@ nonisolated enum PostFlightPipeline {
                 expectedTranscriptRevision: expectedTranscriptRevision
             )
         }
-        if let commitCriticalSection {
-            try commitCriticalSection(flightID, commit)
-        } else {
-            try commit()
-        }
+        try commitCriticalSection(flightID, commit)
         onProgress?(1.0)
 
         return PostFlightPipelineResult(
