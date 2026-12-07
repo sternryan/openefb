@@ -1227,6 +1227,68 @@ struct PostFlightPipelineTests {
         )
         #expect(multiClearanceATCFallback.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.atc.rawValue])
 
+        // Callsign + correction ATC amendment stays .atc while pilot mid-readback self-correction stays .pilot
+        let callsignCorrectionATC = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "N123AB, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "N123AB, correction, maintain 6000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, 6000", confidence: 0.95, audioStartTime: 7, audioEndTime: 9, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(callsignCorrectionATC.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: callsignCorrectionATC) == 100.0)
+
+        let pilotSelfCorrectionFallback = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1234", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1235, correction, 1234", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(pilotSelfCorrectionFallback.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: pilotSelfCorrectionFallback) == 100.0)
+
+        // Repeated value paired with a newly introduced clearance kind stays .atc
+        let repeatedWithNewKindExact = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, contact tower 118.5", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, 5000, 118.5", confidence: 0.95, audioStartTime: 7, audioEndTime: 9, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(repeatedWithNewKindExact.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: repeatedWithNewKindExact) == 100.0)
+
+        let repeatedWithNewKindGerund = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 5000, contact tower 118.5", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, 5000, 118.5", confidence: 0.95, audioStartTime: 7, audioEndTime: 9, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(repeatedWithNewKindGerund.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: repeatedWithNewKindGerund) == 100.0)
+
+        // Pilot wording without new clearance tokens still falls through to matchesReadback
+        let pilotMaintainingOnlyFallback = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Cleared for the approach, maintaining 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(pilotMaintainingOnlyFallback.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: pilotMaintainingOnlyFallback) == 100.0)
+
+        // Noun "request" inside a status question does not suppress a following directive
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do you have my request, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+
         // Angle-qualified correction ("280 degrees") retracts prior heading 270
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),

@@ -312,8 +312,11 @@ nonisolated struct SpeakerMapper: Sendable {
             return false
         }
         let lower = segment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.range(of: "^(?:correction|disregard)\\b", options: .regularExpression) != nil {
-            return false
+        if let markerRange = lower.range(of: "\\b(?:correction|disregard)\\b", options: .regularExpression) {
+            let beforeMarker = String(lower[..<markerRange.lowerBound])
+            if RadioScoreCalculator.extractClearanceTokens(from: beforeMarker).isEmpty {
+                return false
+            }
         }
         let atcAdvisoryMarkers = [
             "radar contact", "radar service terminated", "traffic ", "wind ",
@@ -326,14 +329,12 @@ nonisolated struct SpeakerMapper: Sendable {
         guard !prevTokens.isEmpty else {
             return false
         }
-        if prevTokens.contains(where: { RadioScoreCalculator.matchesReadback($0, inRawReply: segment.text) }) {
-            return true
-        }
+        let prevKinds = Set(prevTokens.map(\.kind))
         let curTokens = RadioScoreCalculator.extractClearanceTokens(from: segment.text)
-        guard !curTokens.isEmpty else {
-            return false
+        if !curTokens.isEmpty {
+            return Set(curTokens.map(\.kind)).isSubset(of: prevKinds)
         }
-        return Set(curTokens.map(\.kind)).isSubset(of: Set(prevTokens.map(\.kind)))
+        return prevTokens.contains(where: { RadioScoreCalculator.matchesReadback($0, inRawReply: segment.text) })
     }
 
     /// Annotate transcript segments with resolved speaker roles using the same primary overlap winner
