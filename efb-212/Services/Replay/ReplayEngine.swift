@@ -93,6 +93,7 @@ final class ReplayEngine {
     private var stagedAudioLifetime: StagedAudioLifetime?
     private var playbackTimer: Timer?
     private var recordingStartTime: Date = Date()
+    private var audioStartOffset: TimeInterval = 0
     private var tickCount: Int = 0
 
     // MARK: - Init
@@ -153,6 +154,9 @@ final class ReplayEngine {
             recordingStartTime = [flightStartDate, trackPoints.first?.timestamp, transcriptOrigin]
                 .compactMap { $0 }
                 .min() ?? Date()
+            audioStartOffset = transcriptOrigin.map {
+                max(0, $0.timeIntervalSince(recordingStartTime))
+            } ?? 0
 
             // Compute total duration across the latest endpoint of track, audio, and transcripts
             // relative to the shared recordingStartTime origin.
@@ -169,11 +173,11 @@ final class ReplayEngine {
                 audioPlayer = player
                 stagedAudioLifetime = StagedAudioLifetime(stagedAudio)
                 if player.duration > 0 {
-                    resolvedDuration = max(resolvedDuration, player.duration)
+                    resolvedDuration = max(resolvedDuration, audioStartOffset + player.duration)
                 }
             }
             if let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
-                resolvedDuration = max(resolvedDuration, maxEnd)
+                resolvedDuration = max(resolvedDuration, audioStartOffset + maxEnd)
             }
             totalDuration = resolvedDuration
 
@@ -193,11 +197,8 @@ final class ReplayEngine {
     func play() {
         isPlaying = true
 
-        // Sync audio to current position
+        // Sync audio to current position (respecting audioStartOffset)
         syncAudioToPosition()
-        if !audioMuted {
-            audioPlayer?.play()
-        }
 
         // Start 20Hz timer for tick updates
         playbackTimer?.invalidate()
@@ -311,6 +312,7 @@ final class ReplayEngine {
         audioPlayer?.stop()
         audioPlayer = nil
         stagedAudioLifetime = nil
+        audioStartOffset = 0
         isPlaying = false
     }
 
@@ -330,12 +332,22 @@ final class ReplayEngine {
 
         updateDerivedState()
 
-        // Drift correction every ~5 seconds (100 ticks)
+        // Keep audio synchronized across audioStartOffset boundaries and correct drift every ~5s
         tickCount += 1
-        if tickCount % 100 == 0, let player = audioPlayer, player.isPlaying, !audioMuted {
-            let drift = abs(currentPosition - player.currentTime)
-            if drift > 0.2 {
-                player.currentTime = currentPosition
+        let audioTime = currentPosition - audioStartOffset
+        if isPlaying, let player = audioPlayer, !audioMuted {
+            if audioTime < 0 || audioTime >= player.duration {
+                if player.isPlaying {
+                    player.pause()
+                }
+            } else if !player.isPlaying {
+                player.currentTime = audioTime
+                player.play()
+            } else if tickCount % 100 == 0 {
+                let drift = abs(audioTime - player.currentTime)
+                if drift > 0.2 {
+                    player.currentTime = audioTime
+                }
             }
         }
     }
@@ -348,15 +360,28 @@ final class ReplayEngine {
         currentAltitude = result.altitude
         currentSpeed = result.speed
 
-        // Find active transcript segment
+        // Find active transcript segment relative to audioStartOffset
+        let audioTime = currentPosition - audioStartOffset
         currentTranscriptIndex = transcriptSegments.firstIndex { segment in
-            currentPosition >= segment.audioStartTime && currentPosition < segment.audioEndTime
+            audioTime >= segment.audioStartTime && audioTime < segment.audioEndTime
         }
     }
 
-    /// Sync AVAudioPlayer currentTime to currentPosition.
+    /// Sync AVAudioPlayer currentTime to currentPosition relative to audioStartOffset.
     private func syncAudioToPosition() {
-        audioPlayer?.currentTime = currentPosition
+        guard let player = audioPlayer else { return }
+        let audioTime = currentPosition - audioStartOffset
+        if audioTime < 0 || audioTime >= player.duration {
+            if player.isPlaying {
+                player.pause()
+            }
+            player.currentTime = max(0, min(audioTime, player.duration))
+        } else {
+            player.currentTime = audioTime
+            if isPlaying, !audioMuted, !player.isPlaying {
+                player.play()
+            }
+        }
     }
 
     /// Compute phase marker fractional positions along the timeline for scrub bar display.

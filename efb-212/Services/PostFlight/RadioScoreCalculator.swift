@@ -64,7 +64,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let refusalPhraseRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:unable|cannot|can't|not\\s+able|negative|refuse|refusing|do\\s+not|don't|will\\s+not|won't|not\\s+(?:crossing|holding|taking|landing|climbing|descending|maintaining|turning|flying|squawking|cleared))\\b",
+            pattern: "\\b(?:(?:won['’]t|will\\s+not|cannot|can['’]t|couldn['’]t|could\\s+not|wouldn['’]t|would\\s+not|may\\s+not|might\\s+not|not\\s+going\\s+to)\\s+be\\s+able|unable|cannot|can['’]t|not\\s+able|negative|refuse|refusing|do\\s+not|don['’]t|will\\s+not|won['’]t|not\\s+(?:crossing|holding|taking|landing|climbing|descending|maintaining|turning|flying|squawking|cleared))\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -147,16 +147,16 @@ nonisolated struct RadioScoreCalculator: Sendable {
         try! NSRegularExpression(pattern: "^\\s*(?:or|nor)\\b", options: [.caseInsensitive])
     }()
 
-    private static let bareRequestOpenerRegex: NSRegularExpression = {
+    private static let compoundRequestOpenerRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?request(?:ing)?\\s*$",
+            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i)|could\\s+(?:we|i)|may\\s+(?:we|i)|are\\s+we|am\\s+i|were\\s+we|was\\s+i|should\\s+(?:we|i))\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let imperativeInstructionOpenerRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*(?:contact|monitor|cleared\\s+(?:for|to)|hold\\s+short|line\\s+up\\s+and\\s+wait|cross\\s+(?:runway|rwy)|squawk|expect|proceed|advise|report)\\b",
+            pattern: "^\\s*(?:contact|monitor|cleared\\s+(?:for|to)|hold\\s+short|line\\s+up\\s+and\\s+wait|cross\\s+(?:runway|rwy)|squawk|maintain|climb|descend|fly|turn|expect|proceed|advise|report)\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -561,7 +561,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 if imperativeInstructionOpenerRegex.firstMatch(in: clauseLeadingText, options: [], range: leadingNS) != nil {
                     let prevClause = String(clauses[idx - 1])
                     let prevNS = NSRange(prevClause.startIndex..<prevClause.endIndex, in: prevClause)
-                    if bareRequestOpenerRegex.firstMatch(in: prevClause, options: [], range: prevNS) == nil {
+                    if compoundRequestOpenerRegex.firstMatch(in: prevClause, options: [], range: prevNS) == nil {
                         break
                     }
                 }

@@ -1157,20 +1157,37 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Affirm", confidence: 0.95, audioStartTime: 3, audioEndTime: 4, flightPhase: "climb", speaker: "pilot"),
         ]) == nil)
 
-        // Status question before imperative ATC instruction ("Do you have the field in sight, contact tower 118.5") remains scorable
+        // Status question before imperative ATC instruction ("contact tower 118.5" or "maintain 5000") remains scorable
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Do you have the field in sight, contact tower 118.5", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, 118.5", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
         ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do you have the field in sight, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
 
-        // Contrast/acknowledgment in spoken order inside a refusal clause ("Unable to maintain 5000 but able to fly heading 270") credits accepted heading
+        // Contrast/acknowledgment in spoken order inside a refusal clause ("but able") credits accepted heading (50.0 vs combined ATC),
+        // while negated ability ("but not able", "but won't be able to") earns 0.0
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but able to fly heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 7, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but able to fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
         ]) == 100.0)
         #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but not able to fly heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 7, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but won't be able to fly heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 7, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but not able to fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but won't be able to fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
 
         // Angle-qualified correction ("280 degrees") retracts prior heading 270
@@ -4407,6 +4424,89 @@ struct PostFlightPipelineTests {
             #expect(abs(lateGPSEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 37.0) < 0.001)
             #expect(abs(lateGPSEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 37.45) < 0.001)
             lateGPSEngine.cleanup()
+        }
+
+        // GPS-only late fixes (no transcripts): explicit flightStartDate must still govern origin and duration
+        let gpsOnlyLateID = UUID()
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: gpsOnlyLateID,
+            timestamp: ltBase.addingTimeInterval(30.0),
+            latitude: 37.0,
+            longitude: -122.0,
+            altitudeFeet: 3000.0,
+            groundSpeedKnots: 110.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: gpsOnlyLateID,
+            timestamp: ltBase.addingTimeInterval(120.0),
+            latitude: 37.9,
+            longitude: -122.9,
+            altitudeFeet: 3900.0,
+            groundSpeedKnots: 110.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try await MainActor.run {
+            let gpsOnlyEngine = ReplayEngine()
+            try gpsOnlyEngine.loadFlight(
+                flightID: gpsOnlyLateID,
+                recordingDB: db,
+                audioURL: nil,
+                flightStartDate: ltBase
+            )
+            #expect(abs(gpsOnlyEngine.totalDuration - 120.0) < 0.01)
+            #expect(abs(gpsOnlyEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 37.0) < 0.001)
+            #expect(abs(gpsOnlyEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 37.45) < 0.001)
+            gpsOnlyEngine.cleanup()
+        }
+
+        // Delayed audio/transcript origin (+30s after flight/track start) translates end to 60s and offsets seeking
+        let delayedAudioFlightID = UUID()
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: delayedAudioFlightID,
+            timestamp: ltBase,
+            latitude: 37.0,
+            longitude: -122.0,
+            altitudeFeet: 3000.0,
+            groundSpeedKnots: 100.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: delayedAudioFlightID,
+            timestamp: ltBase.addingTimeInterval(5.0),
+            latitude: 37.05,
+            longitude: -122.05,
+            altitudeFeet: 3050.0,
+            groundSpeedKnots: 100.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTranscript(TranscriptSegmentRecord(
+            flightID: delayedAudioFlightID,
+            timestamp: ltBase.addingTimeInterval(40.0),
+            text: "Tower cleared for takeoff",
+            confidence: 0.95,
+            audioStartTime: 10.0,
+            audioEndTime: 30.0,
+            flightPhase: "takeoff",
+            speaker: "atc"
+        ))
+        try await MainActor.run {
+            let delayedEngine = ReplayEngine()
+            try delayedEngine.loadFlight(flightID: delayedAudioFlightID, recordingDB: db, audioURL: nil)
+            #expect(abs(delayedEngine.totalDuration - 60.0) < 0.01)
+            delayedEngine.seekTo(20.0)
+            #expect(delayedEngine.currentTranscriptIndex == nil)
+            delayedEngine.seekTo(40.0)
+            #expect(delayedEngine.currentTranscriptIndex == 0)
+            delayedEngine.seekTo(59.5)
+            #expect(delayedEngine.currentTranscriptIndex == 0)
+            delayedEngine.seekTo(60.0)
+            #expect(delayedEngine.currentTranscriptIndex == nil)
+            delayedEngine.cleanup()
         }
     }
 
