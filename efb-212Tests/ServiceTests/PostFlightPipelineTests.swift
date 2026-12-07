@@ -729,6 +729,63 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, cleared to land runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "landing", speaker: "pilot"),
         ]) == 100.0)
 
+        // Prohibited bare runway corrections preserve negative polarity (explicit speakers AND fallback SpeakerMapper)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, will not cross runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+        let mappedProhibitCorrectedViolation = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedProhibitCorrectedViolation[0].speaker == SpeakerRole.atc.rawValue)
+        #expect(mappedProhibitCorrectedViolation[1].speaker == SpeakerRole.pilot.rawValue)
+        #expect(calc.score(segments: mappedProhibitCorrectedViolation).readbackAccuracyScore == 0.0)
+
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Not cleared to land runway 27, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "landing", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, cleared to land runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "landing", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Not cleared to land runway 27, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "landing", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, not cleared to land runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "landing", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Pilot-side refused bare runway corrections keep refusal semantics
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, unable to cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, unable to cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 0.0)
+
+        // FL-abbreviated flight-level clearances and corrections canonicalize cleanly
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain flight level 240, correction, FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, flight level 240", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain flight level 240, correction, FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, FL250", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain flight level 250", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain FL240", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -2896,9 +2953,73 @@ struct PostFlightPipelineTests {
         let emptyRoot = dir.appendingPathComponent("EmptyBundles", isDirectory: true)
         try FileManager.default.createDirectory(at: emptyRoot, withIntermediateDirectories: true)
 
+        actor StandaloneInspector {
+            var transcriberURL: URL?
+            var transcriberIsSymlink: Bool?
+            var transcriberFirstSample: Int16 = 0
+            var diarizerIsSymlink: Bool?
+            var diarizerTotalSamples: Int = 0
+            var diarizerFirstSample: Int16 = 0
+            func recordTranscriber(url: URL, isSymlink: Bool?, firstSample: Int16) {
+                transcriberURL = url
+                transcriberIsSymlink = isSymlink
+                transcriberFirstSample = firstSample
+            }
+            func recordDiarizer(isSymlink: Bool?, totalSamples: Int, firstSample: Int16) {
+                diarizerIsSymlink = isSymlink
+                diarizerTotalSamples = totalSamples
+                diarizerFirstSample = firstSample
+            }
+        }
+        struct StandaloneMutatingTranscriber: ChunkAudioTranscriber {
+            let sourceToMutate: URL
+            let sameLengthSwapWAV: URL
+            let text: String
+            let inspector: StandaloneInspector
+            let readSamples: @Sendable (URL) throws -> [Int16]
+
+            func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
+                let vals = try audioURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+                let samples = try readSamples(audioURL)
+                await inspector.recordTranscriber(
+                    url: audioURL,
+                    isSymlink: vals.isSymbolicLink,
+                    firstSample: samples.first ?? 0
+                )
+                let swapData = try Data(contentsOf: sameLengthSwapWAV)
+                try swapData.write(to: sourceToMutate, options: .atomic)
+                return [RawChunkTranscriptSegment(text: text, confidence: 0.95, startOffset: 0.1, endOffset: 0.8)]
+            }
+        }
+        struct StandaloneDiarizer: DiarizationProvider {
+            let name = "Standalone Stage Inspector"
+            let inspector: StandaloneInspector
+            let readSamples: @Sendable (URL) throws -> [Int16]
+            var isAvailable: Bool { get async { true } }
+            func prepare() async throws {}
+            func diarize(audioURL: URL, maxSpeakers: Int, progressHandler: @Sendable (Double) -> Void) async throws -> DiarizationResult {
+                let vals = try audioURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+                let samples = try readSamples(audioURL)
+                await inspector.recordDiarizer(
+                    isSymlink: vals.isSymbolicLink,
+                    totalSamples: samples.count,
+                    firstSample: samples.first ?? 0
+                )
+                progressHandler(1.0)
+                return DiarizationResult(
+                    segments: [DiarizationSegment(speakerID: 0, startTime: 0, endTime: 1, confidence: 0.95)],
+                    processingDuration: 0.01,
+                    providerName: name,
+                    usedFallback: false
+                )
+            }
+        }
+
         for (idx, root) in [missingRoot, emptyRoot].enumerated() {
             let standaloneFlight = UUID()
-            let recTranscriber = DynamicRecordingTranscriber(text: "Roger standalone call \(idx) N81234")
+            let standaloneWAV = dir.appendingPathComponent("standalone-src-\(idx).wav")
+            try FileManager.default.copyItem(at: originalChunk1Backup, to: standaloneWAV)
+            let inspector = StandaloneInspector()
             switch PostFlightPipeline.locateSealedBundle(forFlightID: standaloneFlight, bundlesDirectory: root) {
             case .notFound:
                 break
@@ -2908,15 +3029,27 @@ struct PostFlightPipelineTests {
             let res = try await PostFlightPipeline.runForFlight(
                 flightID: standaloneFlight,
                 startedAt: t0,
-                fallbackAudioURL: wavURL,
+                fallbackAudioURL: standaloneWAV,
                 recordingDB: db,
                 bundlesDirectory: root,
-                chunkTranscriber: recTranscriber,
+                chunkTranscriber: StandaloneMutatingTranscriber(
+                    sourceToMutate: standaloneWAV,
+                    sameLengthSwapWAV: sameLengthSwapWAV,
+                    text: "Roger standalone call \(idx) N81234",
+                    inspector: inspector,
+                    readSamples: sampleReader
+                ),
+                diarizer: StandaloneDiarizer(inspector: inspector, readSamples: sampleReader),
                 commitCriticalSection: Self.allowCommit
             )
             #expect(res.flightID == standaloneFlight)
-            let seenURLs = await recTranscriber.state.recordedURLs
-            #expect(seenURLs.map(\.standardizedFileURL) == [wavURL.standardizedFileURL])
+            let transcriberURL = try #require(await inspector.transcriberURL)
+            #expect(transcriberURL.standardizedFileURL != standaloneWAV.standardizedFileURL)
+            #expect(await inspector.transcriberIsSymlink == false)
+            #expect(await inspector.transcriberFirstSample == 1200)
+            #expect(await inspector.diarizerIsSymlink == false)
+            #expect(await inspector.diarizerTotalSamples == 16_000)
+            #expect(await inspector.diarizerFirstSample == 1200)
             let storedSegs = try db.transcriptSegments(forFlight: standaloneFlight)
             #expect(storedSegs.count == 1)
             #expect(storedSegs[0].flightID == standaloneFlight)
@@ -3447,34 +3580,38 @@ struct PostFlightPipelineTests {
         final class IndependentWatchdogBox<Value: Sendable>: @unchecked Sendable {
             private let lock = NSLock()
             private var settled = false
+            private var winningOutcome: WatchdogOutcome<Value>?
             private var workerDone = false
             private var outcomeCont: CheckedContinuation<WatchdogOutcome<Value>, Never>?
-            private var teardownCont: CheckedContinuation<Void, Never>?
+            private var teardownCont: (id: UUID, cont: CheckedContinuation<Bool, Never>)?
 
             var isWorkerDone: Bool {
                 lock.withLock { workerDone }
             }
 
             func resolveWorker(_ result: Result<Value, any Error>) {
-                let cont: CheckedContinuation<WatchdogOutcome<Value>, Never>? = lock.withLock {
+                let (outCont, tdCont): (CheckedContinuation<WatchdogOutcome<Value>, Never>?, CheckedContinuation<Bool, Never>?) = lock.withLock {
                     workerDone = true
-                    teardownCont?.resume()
-                    teardownCont = nil
+                    var oCont: CheckedContinuation<WatchdogOutcome<Value>, Never>?
                     if !settled {
                         settled = true
-                        let c = outcomeCont
+                        winningOutcome = .finished(result)
+                        oCont = outcomeCont
                         outcomeCont = nil
-                        return c
                     }
-                    return nil
+                    let tCont = teardownCont?.cont
+                    teardownCont = nil
+                    return (oCont, tCont)
                 }
-                cont?.resume(returning: .finished(result))
+                outCont?.resume(returning: .finished(result))
+                tdCont?.resume(returning: true)
             }
 
             func resolveTimeout() {
                 let cont: CheckedContinuation<WatchdogOutcome<Value>, Never>? = lock.withLock {
                     if !settled {
                         settled = true
+                        winningOutcome = .timedOut
                         let c = outcomeCont
                         outcomeCont = nil
                         return c
@@ -3484,33 +3621,58 @@ struct PostFlightPipelineTests {
                 cont?.resume(returning: .timedOut)
             }
 
+            private func resolveTeardownTimeout(waiterID: UUID) {
+                let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+                    guard let current = teardownCont, current.id == waiterID else { return nil }
+                    teardownCont = nil
+                    return current.cont
+                }
+                cont?.resume(returning: false)
+            }
+
             func awaitOutcome() async -> WatchdogOutcome<Value> {
                 await withCheckedContinuation { cont in
                     let immediate: WatchdogOutcome<Value>? = lock.withLock {
-                        if settled { return nil }
+                        if let existing = winningOutcome {
+                            return existing
+                        }
                         outcomeCont = cont
                         return nil
                     }
-                    _ = immediate
+                    if let immediate {
+                        cont.resume(returning: immediate)
+                    }
                 }
             }
 
-            func waitForWorkerCleanup() async {
-                await withCheckedContinuation { cont in
-                    lock.withLock {
+            func waitForWorkerCleanup(timeout: Duration = .seconds(5)) async -> Bool {
+                let waiterID = UUID()
+                let timerTask = Task.detached { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.resolveTeardownTimeout(waiterID: waiterID)
+                }
+                let completed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    let immediate: Bool? = lock.withLock {
                         if workerDone {
-                            cont.resume()
-                        } else {
-                            teardownCont = cont
+                            return true
                         }
+                        teardownCont = (waiterID, cont)
+                        return nil
+                    }
+                    if let immediate {
+                        cont.resume(returning: immediate)
                     }
                 }
+                timerTask.cancel()
+                return completed
             }
         }
 
         func runWithIndependentFIFOWatchdog<Value: Sendable>(
             fifoPath: String,
             timeout: Duration,
+            unblockMaxAttempts: Int = 200,
+            unblockIntervalMicroseconds: useconds_t = 10_000,
             work: @escaping @Sendable () async throws -> Value
         ) async -> (outcome: WatchdogOutcome<Value>, box: IndependentWatchdogBox<Value>) {
             let box = IndependentWatchdogBox<Value>()
@@ -3529,28 +3691,47 @@ struct PostFlightPipelineTests {
             timerTask.cancel()
             if case .timedOut = outcome {
                 DispatchQueue.global().async {
-                    for _ in 0..<200 {
+                    for _ in 0..<unblockMaxAttempts {
                         if box.isWorkerDone { break }
                         let wfd = fifoPath.withCString { Darwin.open($0, O_WRONLY | O_NONBLOCK) }
                         if wfd >= 0 {
                             _ = Darwin.close(wfd)
                             break
                         }
-                        usleep(10_000)
+                        usleep(unblockIntervalMicroseconds)
                     }
                 }
             }
             return (outcome, box)
         }
 
-        // 10a) Timeout self-test with deliberately delayed blocking FIFO reader: watchdog fails at deadline without hanging, and teardown unblocks reader
+        // 10a) Early-resolution watchdog determinism (settled before awaitOutcome), synchronized delayed FIFO reader, and bounded cleanup failure
+        let earlyFinishBox = IndependentWatchdogBox<Int>()
+        earlyFinishBox.resolveWorker(.success(42))
+        let earlyFinishOutcome = await earlyFinishBox.awaitOutcome()
+        switch earlyFinishOutcome {
+        case .finished(.success(let val)):
+            #expect(val == 42)
+        default:
+            Issue.record("Expected pre-resolved .finished(.success(42)) from awaitOutcome()")
+        }
+        #expect(await earlyFinishBox.waitForWorkerCleanup(timeout: .milliseconds(50)) == true)
+
+        let earlyTimeoutBox = IndependentWatchdogBox<Int>()
+        earlyTimeoutBox.resolveTimeout()
+        guard case .timedOut = await earlyTimeoutBox.awaitOutcome() else {
+            Issue.record("Expected pre-resolved .timedOut from awaitOutcome()")
+            return
+        }
+
         let delayedFIFOPath = dir.appendingPathComponent("delayed-timeout-fifo").path
         #expect(delayedFIFOPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
+        let delayedReaderGate = Gate()
         let (timeoutTestOutcome, timeoutBox) = await runWithIndependentFIFOWatchdog(
             fifoPath: delayedFIFOPath,
             timeout: .milliseconds(40)
         ) {
-            usleep(80_000)
+            await delayedReaderGate.enterAndWaitRelease()
             let rfd = delayedFIFOPath.withCString { Darwin.open($0, O_RDONLY) }
             if rfd >= 0 {
                 var byte: UInt8 = 0
@@ -3560,11 +3741,55 @@ struct PostFlightPipelineTests {
             return true
         }
         guard case .timedOut = timeoutTestOutcome else {
-            Issue.record("Expected .timedOut for delayed FIFO reader self-test")
+            Issue.record("Expected .timedOut for synchronized delayed FIFO reader self-test")
             return
         }
-        await timeoutBox.waitForWorkerCleanup()
+        await delayedReaderGate.release()
+        let delayedCleaned = await timeoutBox.waitForWorkerCleanup(timeout: .seconds(2))
+        #expect(delayedCleaned == true)
         #expect(timeoutBox.isWorkerDone)
+
+        // When unblock retries exhaust before reader opens FIFO, waitForWorkerCleanup returns false boundedly without hanging
+        let exhaustedFIFOPath = dir.appendingPathComponent("exhausted-unblock-fifo").path
+        #expect(exhaustedFIFOPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
+        let exhaustedGate = Gate()
+        let (exhaustedOutcome, exhaustedBox) = await runWithIndependentFIFOWatchdog(
+            fifoPath: exhaustedFIFOPath,
+            timeout: .milliseconds(25),
+            unblockMaxAttempts: 2,
+            unblockIntervalMicroseconds: 5_000
+        ) {
+            await exhaustedGate.enterAndWaitRelease()
+            let rfd = exhaustedFIFOPath.withCString { Darwin.open($0, O_RDONLY) }
+            if rfd >= 0 {
+                var byte: UInt8 = 0
+                _ = Darwin.read(rfd, &byte, 1)
+                _ = Darwin.close(rfd)
+            }
+            return true
+        }
+        guard case .timedOut = exhaustedOutcome else {
+            Issue.record("Expected .timedOut for retry-exhaustion self-test")
+            return
+        }
+        let cleanedWhileExhausted = await exhaustedBox.waitForWorkerCleanup(timeout: .milliseconds(60))
+        #expect(cleanedWhileExhausted == false)
+        #expect(!exhaustedBox.isWorkerDone)
+        await exhaustedGate.release()
+        DispatchQueue.global().async {
+            for _ in 0..<100 {
+                if exhaustedBox.isWorkerDone { break }
+                let wfd = exhaustedFIFOPath.withCString { Darwin.open($0, O_WRONLY | O_NONBLOCK) }
+                if wfd >= 0 {
+                    _ = Darwin.close(wfd)
+                    break
+                }
+                usleep(10_000)
+            }
+        }
+        let exhaustedFinalClean = await exhaustedBox.waitForWorkerCleanup(timeout: .seconds(2))
+        #expect(exhaustedFinalClean == true)
+        #expect(exhaustedBox.isWorkerDone)
 
         // 10b) Real FIFO manifest.json discovery via runForFlight fails immediately under 5s watchdog, skips fallback, and preserves DB rows
         let fifoBundlesRoot = dir.appendingPathComponent("fifo-manifest-bundles", isDirectory: true)

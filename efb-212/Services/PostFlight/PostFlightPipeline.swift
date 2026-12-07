@@ -376,11 +376,23 @@ nonisolated enum PostFlightPipeline {
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
         try commitCriticalSection(flightID) {}
 
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-postflight-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let ext = audioURL.pathExtension.isEmpty ? "wav" : audioURL.pathExtension
+        let stagedAudioURL = try FlightBundleReader.stageRegularFile(
+            from: audioURL,
+            into: tempDir,
+            fileName: "standalone-source.\(ext)"
+        )
+
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
         let rawSegments = try await transcriptionService.transcribeAudioFile(
             flightID: flightID,
-            audioURL: audioURL,
+            audioURL: stagedAudioURL,
             startedAt: startedAt,
             phaseMarkers: phaseMarkers,
             locale: locale,
@@ -389,14 +401,9 @@ nonisolated enum PostFlightPipeline {
         )
         onProgress?(0.55)
 
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-postflight-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempDir) }
-
         return try await finishAnalysis(
             flightID: flightID,
-            audioURL: audioURL,
+            audioURL: stagedAudioURL,
             rawSegments: rawSegments,
             expectedTranscriptRevision: resolvedRevision,
             ownAircraftTail: ownAircraftTail,

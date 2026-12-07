@@ -747,6 +747,74 @@ nonisolated struct FlightBundleReader: Sendable {
         }
     }
 
+    /// Copy one regular audio file into `directoryURL` via `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` + `fstat`
+    /// regular-file validation and exclusive non-symlink destination creation so transcription and diarization
+    /// operate on a stable, immutable snapshot.
+    static func stageRegularFile(
+        from sourceURL: URL,
+        into directoryURL: URL,
+        fileName: String
+    ) throws -> URL {
+        guard !fileName.isEmpty,
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              fileName != ".",
+              fileName != ".." else {
+            throw FlightBundleError.invalidManifest("Invalid staged audio filename '\(fileName)'.")
+        }
+
+        let resolvedSource = sourceURL.resolvingSymlinksInPath()
+        let inFD = resolvedSource.path.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        }
+        guard inFD >= 0 else {
+            throw FlightBundleError.invalidManifest("Failed to open source audio \(sourceURL.lastPathComponent) (errno \(errno)).")
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(inFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(inFD)
+            throw FlightBundleError.invalidManifest("Audio file \(sourceURL.lastPathComponent) is not a regular file.")
+        }
+
+        let flags = Darwin.fcntl(inFD, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(inFD, F_SETFL, flags & ~O_NONBLOCK)
+        }
+        let reader = FileHandle(fileDescriptor: inFD, closeOnDealloc: true)
+        defer { try? reader.close() }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let stagedURL = directoryURL.appendingPathComponent(fileName)
+        let outFD = stagedURL.path.withCString { cPath in
+            Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        }
+        guard outFD >= 0 else {
+            throw FlightBundleError.invalidManifest("Failed to create staged audio \(fileName) (errno \(errno)).")
+        }
+
+        do {
+            let writer = FileHandle(fileDescriptor: outFD, closeOnDealloc: true)
+            while true {
+                let block = try reader.read(upToCount: 65_536) ?? Data()
+                if block.isEmpty { break }
+                try writer.write(contentsOf: block)
+            }
+            try writer.close()
+
+            let stagedValues = try stagedURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard stagedValues.isRegularFile == true, stagedValues.isSymbolicLink != true else {
+                throw FlightBundleError.invalidManifest("Staged audio \(fileName) is not a regular non-symlink file.")
+            }
+            return stagedURL
+        } catch {
+            try? fm.removeItem(at: stagedURL)
+            throw error
+        }
+    }
+
     /// Stitch verified chunks into one playable 16 kHz mono WAV while re-verifying every opened regular-file
     /// descriptor's byte count and SHA-256 directly as bytes stream before atomically publishing to `destinationURL`.
     static func stitchVerifiedChunks(

@@ -135,7 +135,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let bareFlightLevelPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)((?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d)",
+            pattern: "^(\\s*,?\\s*)(?:flight\\s+level|fl)\\s*(\\d{3})(?![0-9a-z]|\\.\\d)",
             options: [.caseInsensitive]
         )
     }()
@@ -470,7 +470,22 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 case "line_up_and_wait": canonicalPrefix = "line up and wait runway "
                 default: canonicalPrefix = "runway "
                 }
-                let replacement = canonicalPrefix + designator
+                let isNegative = isProhibitedInstruction(in: priorClause, matchRange: lastPriorRunway.range)
+                    || isMatchRefused(in: priorClause, matchRange: lastPriorRunway.range)
+                let polarityPrefix: String
+                if isNegative {
+                    switch lastPriorRunway.action {
+                    case "takeoff", "land":
+                        polarityPrefix = "not "
+                    default:
+                        polarityPrefix = "do not "
+                    }
+                } else if isRequestOrQuery(in: priorClause, matchRange: lastPriorRunway.range) {
+                    polarityPrefix = "request "
+                } else {
+                    polarityPrefix = ""
+                }
+                let replacement = polarityPrefix + canonicalPrefix + designator
                 let replaceStartOffset = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
                 let replaceEndOffset = tail.distance(from: tail.startIndex, to: designatorRange.upperBound)
                 let startIdx = text.index(markerRange.upperBound, offsetBy: replaceStartOffset)
@@ -483,14 +498,16 @@ nonisolated struct RadioScoreCalculator: Sendable {
             if let flMatch = bareFlightLevelPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
                flMatch.numberOfRanges >= 3,
                let wsRange = Range(flMatch.range(at: 1), in: tail),
-               let flRange = Range(flMatch.range(at: 2), in: tail),
+               let digitsRange = Range(flMatch.range(at: 2), in: tail),
                clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
-                let keyword = "maintain "
-                let wsCount = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
-                let flCount = tail.distance(from: flRange.lowerBound, to: flRange.upperBound)
-                let insertionPoint = text.index(markerRange.upperBound, offsetBy: wsCount)
-                text.insert(contentsOf: keyword, at: insertionPoint)
-                searchOffset = text.index(insertionPoint, offsetBy: keyword.count + flCount)
+                let digits = String(tail[digitsRange])
+                let replacement = "maintain flight level \(digits)"
+                let replaceStartOffset = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
+                let replaceEndOffset = tail.distance(from: tail.startIndex, to: digitsRange.upperBound)
+                let startIdx = text.index(markerRange.upperBound, offsetBy: replaceStartOffset)
+                let endIdx = text.index(markerRange.upperBound, offsetBy: replaceEndOffset)
+                text.replaceSubrange(startIdx..<endIdx, with: replacement)
+                searchOffset = text.index(startIdx, offsetBy: replacement.count)
                 continue
             }
 
@@ -677,7 +694,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
     private static let clearanceTokenRegexes: [(kind: ClearanceToken.Kind, regex: NSRegularExpression)] = {
         let defs: [(ClearanceToken.Kind, String)] = [
             (.squawk, "\\bsquawk\\s+(\\d{4})(?![0-9a-z]|\\.\\d)"),
-            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight\\s+level\\s+\\d{3})(?![0-9a-z]|\\.\\d)"),
+            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d)"),
         ]
         return defs.compactMap { kind, pat in
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
@@ -805,7 +822,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
                       let swiftRange = Range(match.range(at: 1), in: text) else {
                     return nil
                 }
-                let normalized = normalizeForClearanceMatch(String(text[swiftRange]))
+                var normalized = normalizeForClearanceMatch(String(text[swiftRange]))
+                if kind == .altitude, normalized.hasPrefix("fl") {
+                    let tailDigits = normalized.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                    if tailDigits.count == 3, tailDigits.allSatisfy(\.isNumber) {
+                        normalized = "flight level \(tailDigits)"
+                    }
+                }
                 guard !normalized.isEmpty else { return nil }
                 return (ClearanceToken(kind: kind, value: normalized), fullRange)
             }
