@@ -109,12 +109,16 @@ final class ReplayViewModel {
         ) else {
             throw FlightBundleError.invalidManifest("Could not resolve recordings directory for flight audio.")
         }
-        return try FlightBundleReader.stageRegularFile(
-            from: resolved.candidateURL,
-            trustedRoot: resolved.rawRecordingsRoot,
-            fileNamePrefix: "replay-audio",
-            onBlockCopied: onBlockCopied
-        )
+        do {
+            return try FlightBundleReader.stageRegularFile(
+                from: resolved.candidateURL,
+                trustedRoot: resolved.rawRecordingsRoot,
+                fileNamePrefix: "replay-audio",
+                onBlockCopied: onBlockCopied
+            )
+        } catch FlightBundleError.audioFileNotFound {
+            return nil
+        }
     }
 
     /// Load flight data from RecordingDatabase and stage any optional audio file off the main actor.

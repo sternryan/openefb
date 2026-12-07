@@ -195,14 +195,15 @@ struct PostFlightPipelineTests {
         #expect(neighborAnnotated[0].speaker == SpeakerRole.pilot.rawValue)
         #expect(RadioScoreCalculator().score(segments: neighborAnnotated).pilotSegmentCount == 1)
 
-        // Duplicate-counting reversal check: "Roger" (len 5) overlapped by 2 intervals of speaker 0 vs "Roger wilco" (len 11) for speaker 1
+        // Duplicate-counting reversal check: "Roger" (len 5) overlapped by 3 intervals of speaker 0 (15 if triple-counted) vs "Roger wilco" (len 11) for speaker 1
         let dupCountSegs = [
-            TranscriptSegmentRecord(flightID: flightID, text: "Roger", confidence: 0.9, audioStartTime: 0.0, audioEndTime: 2.0, flightPhase: "cruise"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger", confidence: 0.9, audioStartTime: 0.0, audioEndTime: 3.0, flightPhase: "cruise"),
             TranscriptSegmentRecord(flightID: flightID, text: "Roger wilco", confidence: 0.9, audioStartTime: 5.0, audioEndTime: 9.0, flightPhase: "cruise"),
         ]
         let dupCountDiar = [
             DiarizationSegment(speakerID: 0, startTime: 0.0, endTime: 1.0, confidence: 0.9),
             DiarizationSegment(speakerID: 0, startTime: 1.0, endTime: 2.0, confidence: 0.9),
+            DiarizationSegment(speakerID: 0, startTime: 2.0, endTime: 3.0, confidence: 0.9),
             DiarizationSegment(speakerID: 1, startTime: 5.0, endTime: 9.0, confidence: 0.9),
         ]
         let dupCountMap = mapper.mapSpeakers(diarizationSegments: dupCountDiar, transcriptSegments: dupCountSegs)
@@ -1090,6 +1091,32 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270?", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
+
+        // Trailing confirmation question referring back to preceding clause still forfeits credit
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, is that correct?", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Distance units neither earn altitude credit nor trigger altitude correction retraction
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 500", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, 500 miles", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "approach", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 500", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 500, correction, 300 miles", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Compound request carries request state across coordinated clauses until an explicit acknowledgment resets it
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Requesting heading 270, maintain 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Requesting heading 270, wilco maintain 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
 
         let summary = calc.score(segments: threeFastPairs, ownAircraftTail: "N81234")
         #expect(summary.overallScore != nil && summary.overallScore! > 80.0)
@@ -3659,6 +3686,23 @@ struct PostFlightPipelineTests {
             }
         }
 
+        @Sendable func cancelAndAwaitBounded(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async -> Bool {
+            task.cancel()
+            return await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    await task.value
+                    return true
+                }
+                group.addTask {
+                    try? await Task.sleep(for: timeout)
+                    return false
+                }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
+        }
+
         let stageGate = AsyncStageGate()
         let cancelRecordID = UUID()
         let cancelContainer = try ModelContainer(
@@ -3702,7 +3746,8 @@ struct PostFlightPipelineTests {
         #expect(enteredCancelGate == true)
         if !enteredCancelGate {
             await stageGate.release()
-            await activeLoadTask.value
+            let tornDown = await cancelAndAwaitBounded(activeLoadTask)
+            #expect(tornDown == true)
             return
         }
         let lateStagedRoot = try #require(await stageGate.stagedRootURL)
@@ -3828,6 +3873,12 @@ struct PostFlightPipelineTests {
         defer { multiGate.block0Release.signal() }
         let enteredBlock0 = await multiGate.waitForBlock0Entered()
         #expect(enteredBlock0 == true)
+        if !enteredBlock0 {
+            multiGate.block0Release.signal()
+            let tornDown = await cancelAndAwaitBounded(multiLoadTask)
+            #expect(tornDown == true)
+            return
+        }
         multiLoadTask.cancel()
         multiGate.block0Release.signal()
         await multiLoadTask.value
@@ -3871,7 +3922,8 @@ struct PostFlightPipelineTests {
         #expect(enteredQGate == true)
         if !enteredQGate {
             await qGate.release()
-            await qTask.value
+            let tornDown = await cancelAndAwaitBounded(qTask)
+            #expect(tornDown == true)
             return
         }
         let qStagedRoot = try #require(await qGate.stagedRootURL)
@@ -3955,6 +4007,78 @@ struct PostFlightPipelineTests {
         #expect(await MainActor.run { trackOnlyVM.loadError } == nil)
         #expect(await MainActor.run { trackOnlyVM.replayEngine.activeAudioURL } == nil)
         #expect(await MainActor.run { trackOnlyVM.replayEngine.trackPointCount } == 1)
+
+        // 3g-2) Missing regular audio file inside trusted root degrades to unavailable audio without blocking track replay,
+        //       while a dangling symlink inside trusted root still fails with invalidManifest and loadError.
+        let missingAudioFlightID = UUID()
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: missingAudioFlightID,
+            timestamp: Date(timeIntervalSince1970: 1_760_650_010),
+            latitude: 37.6,
+            longitude: -122.3,
+            altitudeFeet: 4000.0,
+            groundSpeedKnots: 120.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 280.0
+        ))
+        let missingAudioVM = await MainActor.run { ReplayViewModel() }
+        let missingAudioRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
+            let r = SchemaV1.FlightRecord()
+            r.id = missingAudioFlightID
+            r.audioFileURL = "efb-212/recordings/deleted-optional-audio.wav"
+            return r
+        }
+        let missingAudioTask = try #require(
+            await MainActor.run {
+                missingAudioVM.loadFlight(flightRecord: missingAudioRecord, appState: cancelAppState, recordingDatabase: db) { storedPath in
+                    try ReplayViewModel.stageTrustedAudio(
+                        storedPath: storedPath,
+                        recordingsRoot: prodRecordings,
+                        appSupportRoot: prodAppSupport
+                    )
+                }
+            }
+        )
+        await missingAudioTask.value
+        #expect(await MainActor.run { missingAudioVM.isLoading } == false)
+        #expect(await MainActor.run { missingAudioVM.loadError } == nil)
+        #expect(await MainActor.run { missingAudioVM.replayEngine.activeAudioURL } == nil)
+        #expect(await MainActor.run { missingAudioVM.replayEngine.trackPointCount } == 1)
+
+        let danglingLink = prodRecordings.appendingPathComponent("dangling-replay-link.wav")
+        try FileManager.default.createSymbolicLink(
+            at: danglingLink,
+            withDestinationURL: dir.appendingPathComponent("nonexistent-symlink-target.wav")
+        )
+        #expect(throws: FlightBundleError.self) {
+            _ = try ReplayViewModel.stageTrustedAudio(
+                storedPath: "efb-212/recordings/dangling-replay-link.wav",
+                recordingsRoot: prodRecordings,
+                appSupportRoot: prodAppSupport
+            )
+        }
+        let danglingVM = await MainActor.run { ReplayViewModel() }
+        let danglingRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
+            let r = SchemaV1.FlightRecord()
+            r.id = missingAudioFlightID
+            r.audioFileURL = "efb-212/recordings/dangling-replay-link.wav"
+            return r
+        }
+        let danglingTask = try #require(
+            await MainActor.run {
+                danglingVM.loadFlight(flightRecord: danglingRecord, appState: cancelAppState, recordingDatabase: db) { storedPath in
+                    try ReplayViewModel.stageTrustedAudio(
+                        storedPath: storedPath,
+                        recordingsRoot: prodRecordings,
+                        appSupportRoot: prodAppSupport
+                    )
+                }
+            }
+        )
+        await danglingTask.value
+        #expect(await MainActor.run { danglingVM.isLoading } == false)
+        #expect(await MainActor.run { danglingVM.loadError } != nil)
+        #expect(await MainActor.run { danglingVM.replayEngine.activeAudioURL } == nil)
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {

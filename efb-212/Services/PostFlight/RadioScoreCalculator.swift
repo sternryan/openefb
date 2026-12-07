@@ -99,10 +99,19 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let queryCorrectionResetRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:but|however|instead|affirmative|wilco|roger|able)\\b",
+            pattern: "\\b(?:but|however|instead|affirmative|wilco|roger|able|disregard)\\b",
             options: [.caseInsensitive]
         )
     }()
+
+    private static let commaTrailingConfirmationQuestionRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*,\\s*(?:(?:is\\s+(?:that|this|it)\\s+)?(?:correct|right|affirmative)|confirm(?:ed)?|verify|correct|right|say\\s+again)\\s*\\?",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let nonAltitudeUnitPattern = "(?:knots|kts|kt|degrees|deg|mach|miles|nm|minutes|min|seconds|sec)"
 
     private static let commaTrailingRefusalRegex: NSRegularExpression = {
         try! NSRegularExpression(
@@ -142,21 +151,21 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let bareRunwayPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach|feet|ft|msl|miles|nm|minutes|min|seconds|sec)\\b)",
+            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d|\\s*(?:\(nonAltitudeUnitPattern)|feet|ft|msl)\\b)",
             options: [.caseInsensitive]
         )
     }()
 
     private static let bareFlightLevelPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(?:flight\\s+level|fl)\\s*(\\d{3})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach|feet|ft|msl)\\b)",
+            pattern: "^(\\s*,?\\s*)(?:flight\\s+level|fl)\\s*(\\d{3})(?![0-9a-z]|\\.\\d|\\s*(?:\(nonAltitudeUnitPattern)|feet|ft|msl)\\b)",
             options: [.caseInsensitive]
         )
     }()
 
     private static let bareNumericPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|mach|miles|nm|minutes|min|seconds|sec)\\b)",
+            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)",
             options: [.caseInsensitive]
         )
     }()
@@ -186,21 +195,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let clauseAltitudeHintRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?|altitude)\\s+\\d{3,5}(?!\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)(?![0-9a-z]|\\.\\d)|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
-            options: [.caseInsensitive]
-        )
-    }()
-
-    private static let bareRequestOpenerRegex: NSRegularExpression = {
-        try! NSRegularExpression(
-            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?request(?:ing)?\\s*$",
+            pattern: "\\b(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?|altitude)\\s+\\d{3,5}(?!\\s*\(nonAltitudeUnitPattern)\\b)(?![0-9a-z]|\\.\\d)|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let anyAltitudeMentionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b))",
+            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b))",
             options: [.caseInsensitive]
         )
     }()
@@ -480,16 +482,6 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return false
     }
 
-    private static func clauseHasClearanceValue(_ clause: String) -> Bool {
-        if !extractRunwayMentions(from: clause, regex: pilotRunwayRegex).isEmpty { return true }
-        if !extractPilotHeadingMentions(from: clause).isEmpty { return true }
-        if !extractVHFComFrequenciesKHz(from: clause).isEmpty { return true }
-        let nsRange = NSRange(clause.startIndex..<clause.endIndex, in: clause)
-        if anySquawkMentionRegex.firstMatch(in: clause, options: [], range: nsRange) != nil { return true }
-        if anyAltitudeMentionRegex.firstMatch(in: clause, options: [], range: nsRange) != nil { return true }
-        return false
-    }
-
     private static func isRequestOrQuery(in text: String, matchRange: Range<String.Index>) -> Bool {
         let prefix = text[..<matchRange.lowerBound]
         let sentencePrefix: Substring
@@ -499,49 +491,37 @@ nonisolated struct RadioScoreCalculator: Sendable {
             sentencePrefix = prefix
         }
 
-        let localClausePrefix: Substring
-        if let commaIdx = sentencePrefix.lastIndex(of: ",") {
-            localClausePrefix = sentencePrefix[sentencePrefix.index(after: commaIdx)...]
-        } else {
-            localClausePrefix = sentencePrefix
-        }
-
-        let localStr = String(localClausePrefix)
-        let localRange = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
-        if requestOrQueryPrefixRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
-            return true
-        }
-
-        if let lastComma = sentencePrefix.lastIndex(of: ","),
-           queryCorrectionResetRegex.firstMatch(in: localStr, options: [], range: localRange) == nil {
-            let beforeComma = sentencePrefix[..<lastComma]
-            let prevClause: Substring
-            if let prevComma = beforeComma.lastIndex(of: ",") {
-                prevClause = beforeComma[beforeComma.index(after: prevComma)...]
-            } else {
-                prevClause = beforeComma
-            }
-            let prevStr = String(prevClause)
-            let prevRange = NSRange(prevStr.startIndex..<prevStr.endIndex, in: prevStr)
-            if bareRequestOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil
-                || (requestOrQueryPrefixRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil
-                    && !clauseHasClearanceValue(prevStr)) {
+        let clauses = sentencePrefix.split(separator: ",", omittingEmptySubsequences: false)
+        for clauseSub in clauses.reversed() {
+            let clauseStr = String(clauseSub)
+            let clauseRange = NSRange(clauseStr.startIndex..<clauseStr.endIndex, in: clauseStr)
+            let lastReqEnd = requestOrQueryPrefixRegex
+                .matches(in: clauseStr, options: [], range: clauseRange)
+                .last
+                .map { $0.range.location + $0.range.length }
+            let lastResetEnd = queryCorrectionResetRegex
+                .matches(in: clauseStr, options: [], range: clauseRange)
+                .last
+                .map { $0.range.location + $0.range.length }
+            if let reqEnd = lastReqEnd, let resetEnd = lastResetEnd {
+                if reqEnd > resetEnd {
+                    return true
+                }
+                break
+            } else if lastReqEnd != nil {
                 return true
+            } else if lastResetEnd != nil {
+                break
             }
-        }
-
-        if hasPrecedingCorrectionClauseSubject(
-            sentencePrefix: sentencePrefix,
-            localClause: localStr,
-            resetRegex: queryCorrectionResetRegex,
-            evaluatePriorClause: { priorStr in
-                isRequestOrQuery(in: priorStr, matchRange: priorStr.endIndex..<priorStr.endIndex)
-            }
-        ) {
-            return true
         }
 
         let suffix = text[matchRange.upperBound...]
+        let suffixStr = String(suffix)
+        let suffixNS = NSRange(suffixStr.startIndex..<suffixStr.endIndex, in: suffixStr)
+        if commaTrailingConfirmationQuestionRegex.firstMatch(in: suffixStr, options: [], range: suffixNS) != nil {
+            return true
+        }
+
         let searchEnd = firstSentenceDelimiterIndex(in: suffix) ?? suffix.endIndex
         var sIdx = suffix.startIndex
         while sIdx < searchEnd {
@@ -1250,9 +1230,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
                 let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
-                pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach|feet|ft|msl)\\b)"
+                pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d|\\s*(?:\(Self.nonAltitudeUnitPattern)|feet|ft|msl)\\b)"
             } else {
-                let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)"
+                let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*\(Self.nonAltitudeUnitPattern)\\b)"
                 pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escaped)\(nonAltitudeUnitLookahead))"
             }
         }

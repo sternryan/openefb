@@ -151,6 +151,7 @@ nonisolated struct StagedAudioFile: Sendable {
 
 nonisolated enum FlightBundleError: LocalizedError, Sendable, Equatable {
     case directoryNotFound(String)
+    case audioFileNotFound(String)
     case invalidManifest(String)
     case checksumMismatch(fileName: String, expected: String, actual: String)
     case noAudioChunks(String)
@@ -160,6 +161,8 @@ nonisolated enum FlightBundleError: LocalizedError, Sendable, Equatable {
         switch self {
         case .directoryNotFound(let path):
             return "Flight bundle directory not found: \(path)"
+        case .audioFileNotFound(let name):
+            return "Audio file not found: \(name)"
         case .invalidManifest(let detail):
             return "Invalid bundle manifest: \(detail)"
         case .checksumMismatch(let fileName, let expected, let actual):
@@ -889,8 +892,12 @@ nonisolated struct FlightBundleReader: Sendable {
             Darwin.open(cPath, O_RDONLY | O_DIRECTORY)
         }
         guard rootFD >= 0 else {
+            let openErrno = errno
+            if openErrno == ENOENT {
+                throw FlightBundleError.audioFileNotFound(sourceURL.lastPathComponent)
+            }
             throw FlightBundleError.invalidManifest(
-                "Failed to open trusted recordings directory (errno \(errno))."
+                "Failed to open trusted recordings directory (errno \(openErrno))."
             )
         }
 
@@ -903,6 +910,9 @@ nonisolated struct FlightBundleReader: Sendable {
             let openErrno = errno
             Darwin.close(dirFD)
             guard nextFD >= 0 else {
+                if openErrno == ENOENT {
+                    throw FlightBundleError.audioFileNotFound(sourceURL.lastPathComponent)
+                }
                 throw FlightBundleError.invalidManifest(
                     "Audio path component \(component) is inaccessible or a symbolic link (errno \(openErrno))."
                 )
@@ -917,6 +927,9 @@ nonisolated struct FlightBundleReader: Sendable {
         let openErrno = errno
         Darwin.close(dirFD)
         guard inFD >= 0 else {
+            if openErrno == ENOENT {
+                throw FlightBundleError.audioFileNotFound(sourceURL.lastPathComponent)
+            }
             throw FlightBundleError.invalidManifest(
                 "Failed to open source audio \(sourceURL.lastPathComponent) without following symlinks (errno \(openErrno))."
             )
