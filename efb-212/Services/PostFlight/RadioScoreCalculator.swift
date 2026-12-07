@@ -142,21 +142,21 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let bareRunwayPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)",
+            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach|feet|ft|msl|miles|nm|minutes|min|seconds|sec)\\b)",
             options: [.caseInsensitive]
         )
     }()
 
     private static let bareFlightLevelPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(?:flight\\s+level|fl)\\s*(\\d{3})(?![0-9a-z]|\\.\\d)",
+            pattern: "^(\\s*,?\\s*)(?:flight\\s+level|fl)\\s*(\\d{3})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach|feet|ft|msl)\\b)",
             options: [.caseInsensitive]
         )
     }()
 
     private static let bareNumericPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|mach)\\b)",
+            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|mach|miles|nm|minutes|min|seconds|sec)\\b)",
             options: [.caseInsensitive]
         )
     }()
@@ -480,6 +480,16 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return false
     }
 
+    private static func clauseHasClearanceValue(_ clause: String) -> Bool {
+        if !extractRunwayMentions(from: clause, regex: pilotRunwayRegex).isEmpty { return true }
+        if !extractPilotHeadingMentions(from: clause).isEmpty { return true }
+        if !extractVHFComFrequenciesKHz(from: clause).isEmpty { return true }
+        let nsRange = NSRange(clause.startIndex..<clause.endIndex, in: clause)
+        if anySquawkMentionRegex.firstMatch(in: clause, options: [], range: nsRange) != nil { return true }
+        if anyAltitudeMentionRegex.firstMatch(in: clause, options: [], range: nsRange) != nil { return true }
+        return false
+    }
+
     private static func isRequestOrQuery(in text: String, matchRange: Range<String.Index>) -> Bool {
         let prefix = text[..<matchRange.lowerBound]
         let sentencePrefix: Substring
@@ -503,7 +513,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
 
         if let lastComma = sentencePrefix.lastIndex(of: ","),
-           refusalContrastPivotRegex.firstMatch(in: localStr, options: [], range: localRange) == nil {
+           queryCorrectionResetRegex.firstMatch(in: localStr, options: [], range: localRange) == nil {
             let beforeComma = sentencePrefix[..<lastComma]
             let prevClause: Substring
             if let prevComma = beforeComma.lastIndex(of: ",") {
@@ -513,7 +523,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
             let prevStr = String(prevClause)
             let prevRange = NSRange(prevStr.startIndex..<prevStr.endIndex, in: prevStr)
-            if bareRequestOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil {
+            if bareRequestOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil
+                || (requestOrQueryPrefixRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil
+                    && !clauseHasClearanceValue(prevStr)) {
                 return true
             }
         }
@@ -533,6 +545,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
         let searchEnd = firstSentenceDelimiterIndex(in: suffix) ?? suffix.endIndex
         var sIdx = suffix.startIndex
         while sIdx < searchEnd {
+            if suffix[sIdx] == "," {
+                return false
+            }
             if suffix[sIdx] == "?" {
                 return true
             }

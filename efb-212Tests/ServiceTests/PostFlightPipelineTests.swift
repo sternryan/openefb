@@ -1061,6 +1061,36 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Confirm 124.75, correction, 124.7", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
         ]) == 0.0)
 
+        // Speed unit after runway correction must not expand as runway replacement
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 25", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, cross runway 24, correction, 25 knots", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Active request spans comma-separated request phrase unless an explicit acknowledgment resets it
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 180, correction, requesting left turn, heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 180, correction, requesting left turn, wilco heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Question mark applies only to the clause it terminates, across both comma and period separators
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, can we climb?", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270. Can we climb?", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270?", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
         let summary = calc.score(segments: threeFastPairs, ownAircraftTail: "N81234")
         #expect(summary.overallScore != nil && summary.overallScore! > 80.0)
         #expect(summary.pilotSegmentCount == 3)
@@ -3584,38 +3614,41 @@ struct PostFlightPipelineTests {
         actor AsyncStageGate {
             private var enteredCont: CheckedContinuation<Bool, Never>?
             private var releaseCont: CheckedContinuation<Void, Never>?
-            private var entered = false
+            private var entryOutcome: Bool?
             private var released = false
             private(set) var stagedRootURL: URL?
 
+            private func resolveEntry(_ outcome: Bool) {
+                guard entryOutcome == nil else { return }
+                entryOutcome = outcome
+                let cont = enteredCont
+                enteredCont = nil
+                cont?.resume(returning: outcome)
+            }
             func waitEntered(timeout: Duration = .seconds(5)) async -> Bool {
-                if entered { return true }
+                if let entryOutcome { return entryOutcome }
                 return await withCheckedContinuation { cont in
-                    if entered {
-                        cont.resume(returning: true)
+                    if let entryOutcome {
+                        cont.resume(returning: entryOutcome)
                         return
                     }
                     enteredCont = cont
                     Task {
                         try? await Task.sleep(for: timeout)
-                        await self.timeoutEnteredWait()
+                        await self.resolveEntry(false)
                     }
                 }
             }
-            private func timeoutEnteredWait() {
-                if let cont = enteredCont {
-                    enteredCont = nil
-                    cont.resume(returning: false)
-                }
-            }
             func failEnteredIfPending() {
-                timeoutEnteredWait()
+                resolveEntry(false)
             }
             func recordStagedRoot(_ url: URL?) async {
+                guard let url else {
+                    resolveEntry(false)
+                    return
+                }
                 stagedRootURL = url
-                entered = true
-                enteredCont?.resume(returning: true)
-                enteredCont = nil
+                resolveEntry(true)
                 if released { return }
                 await withCheckedContinuation { releaseCont = $0 }
             }
@@ -3854,7 +3887,18 @@ struct PostFlightPipelineTests {
         #expect(!FileManager.default.fileExists(atPath: qStagedRoot.path))
 
         // 3g) Ordinary staging copy error surfaces loadError instead of opening silent zero-audio replay;
-        //     track-only flight (audioFileURL == nil) still succeeds without error.
+        //     track-only flight (audioFileURL == nil) still loads seeded track points without error.
+        final class CallbackProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var invoked = false
+            func markInvoked() {
+                lock.withLock { invoked = true }
+            }
+            var wasInvoked: Bool {
+                lock.withLock { invoked }
+            }
+        }
+        let errProbe = CallbackProbe()
         let errVM = await MainActor.run { ReplayViewModel() }
         let errRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
             let r = SchemaV1.FlightRecord()
@@ -3870,6 +3914,7 @@ struct PostFlightPipelineTests {
                         recordingsRoot: prodRecordings,
                         appSupportRoot: prodAppSupport,
                         onBlockCopied: { _ in
+                            errProbe.markInvoked()
                             throw POSIXError(.ENOSPC)
                         }
                     )
@@ -3877,14 +3922,26 @@ struct PostFlightPipelineTests {
             }
         )
         await errTask.value
+        #expect(errProbe.wasInvoked == true)
         #expect(await MainActor.run { errVM.isLoading } == false)
         #expect(await MainActor.run { errVM.loadError } != nil)
         #expect(await MainActor.run { errVM.replayEngine.activeAudioURL } == nil)
 
+        let trackOnlyFlightID = UUID()
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: trackOnlyFlightID,
+            timestamp: Date(timeIntervalSince1970: 1_760_650_000),
+            latitude: 37.5,
+            longitude: -122.2,
+            altitudeFeet: 3500.0,
+            groundSpeedKnots: 115.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
         let trackOnlyVM = await MainActor.run { ReplayViewModel() }
         let trackOnlyRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
             let r = SchemaV1.FlightRecord()
-            r.id = UUID()
+            r.id = trackOnlyFlightID
             r.audioFileURL = nil
             return r
         }
@@ -3897,6 +3954,7 @@ struct PostFlightPipelineTests {
         #expect(await MainActor.run { trackOnlyVM.isLoading } == false)
         #expect(await MainActor.run { trackOnlyVM.loadError } == nil)
         #expect(await MainActor.run { trackOnlyVM.replayEngine.activeAudioURL } == nil)
+        #expect(await MainActor.run { trackOnlyVM.replayEngine.trackPointCount } == 1)
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {
