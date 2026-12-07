@@ -18,6 +18,43 @@ import Testing
 
 struct PostFlightPipelineTests {
 
+    private nonisolated final class CommitGateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries = 0
+        private var commitEntered = false
+        private var enteredCont: CheckedContinuation<Void, Never>?
+        let releaseSemaphore = DispatchSemaphore(value: 0)
+
+        func waitUntilCommitEntered() async {
+            await withCheckedContinuation { cont in
+                lock.withLock {
+                    if commitEntered {
+                        cont.resume()
+                    } else {
+                        enteredCont = cont
+                    }
+                }
+            }
+        }
+
+        func enterAndRun(_ operation: () throws -> Void) throws {
+            let isCommitEntry: Bool = lock.withLock {
+                entries += 1
+                if entries == 2 {
+                    commitEntered = true
+                    enteredCont?.resume()
+                    enteredCont = nil
+                    return true
+                }
+                return false
+            }
+            if isCommitEntry {
+                releaseSemaphore.wait()
+            }
+            try operation()
+        }
+    }
+
     private func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openefb-postflight-test-\(label)-\(UUID().uuidString)", isDirectory: true)
@@ -487,6 +524,50 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Turn right heading 270, climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Right heading 270, unable 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 50.0)
+
+        // Comma-after-unable must also deny credit over full altitude phrases ("Unable, maintain 5000", etc.)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable, maintain 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable, climb to 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain flight level 240", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable, maintain flight level 240", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Fallback attribution for "Negative, cannot cross runway 27" must retain .pilot label and 0.0 readback score
+        let negRefusalSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Negative, cannot cross runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+        ]
+        let mappedNegRefusal = SpeakerMapper().applySpeakerMapping(
+            segments: negRefusalSegs,
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedNegRefusal[0].speaker == SpeakerRole.atc.rawValue)
+        #expect(mappedNegRefusal[1].speaker == SpeakerRole.pilot.rawValue)
+        #expect(calc.score(segments: mappedNegRefusal).readbackAccuracyScore == 0.0)
+
+        // Prohibited ATC instruction ("Do not cross runway 27") must give 0% for affirmative crossing and 100% for refusal
+        let prohibitSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+        ]
+        let mappedProhibitBad = SpeakerMapper().applySpeakerMapping(
+            segments: prohibitSegs,
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedProhibitBad[0].speaker == SpeakerRole.atc.rawValue)
+        #expect(mappedProhibitBad[1].speaker == SpeakerRole.pilot.rawValue)
+        #expect(calc.score(segments: mappedProhibitBad).readbackAccuracyScore == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Will not cross runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
 
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
@@ -2461,13 +2542,15 @@ struct PostFlightPipelineTests {
             var transcriberChunk1IsSymlink: Bool?
             var diarizedTotalSamples: Int = 0
             var diarizedChunk1FirstSample: Int16 = 0
+            var diarizedIsSymlink: Bool?
             func recordChunk1(sample: Int16, isSymlink: Bool?) {
                 transcriberChunk1FirstSample = sample
                 transcriberChunk1IsSymlink = isSymlink
             }
-            func recordDiarized(totalSamples: Int, chunk1FirstSample: Int16) {
+            func recordDiarized(totalSamples: Int, chunk1FirstSample: Int16, isSymlink: Bool?) {
                 diarizedTotalSamples = totalSamples
                 diarizedChunk1FirstSample = chunk1FirstSample
+                diarizedIsSymlink = isSymlink
             }
         }
         struct SourceMutatingTranscriber: ChunkAudioTranscriber {
@@ -2497,9 +2580,10 @@ struct PostFlightPipelineTests {
             var isAvailable: Bool { get async { true } }
             func prepare() async throws {}
             func diarize(audioURL: URL, maxSpeakers: Int, progressHandler: @Sendable (Double) -> Void) async throws -> DiarizationResult {
+                let vals = try audioURL.resourceValues(forKeys: [.isSymbolicLinkKey])
                 let samples = try readSamples(audioURL)
                 let secondHalfFirst = samples.count > 16_000 ? samples[16_000] : 0
-                await inspector.recordDiarized(totalSamples: samples.count, chunk1FirstSample: secondHalfFirst)
+                await inspector.recordDiarized(totalSamples: samples.count, chunk1FirstSample: secondHalfFirst, isSymlink: vals.isSymbolicLink)
                 progressHandler(1.0)
                 return DiarizationResult(
                     segments: [DiarizationSegment(speakerID: 0, startTime: 0, endTime: 2, confidence: 0.95)],
@@ -2538,6 +2622,7 @@ struct PostFlightPipelineTests {
         )
         #expect(await regularInspector.transcriberChunk1FirstSample == 1200)
         #expect(await regularInspector.transcriberChunk1IsSymlink == false)
+        #expect(await regularInspector.diarizedIsSymlink == false)
         #expect(await regularInspector.diarizedTotalSamples == 32_000)
         #expect(await regularInspector.diarizedChunk1FirstSample == 1200)
 
@@ -2612,6 +2697,7 @@ struct PostFlightPipelineTests {
         )
         #expect(await symlinkInspector.transcriberChunk1IsSymlink == false)
         #expect(await symlinkInspector.transcriberChunk1FirstSample == 1200)
+        #expect(await symlinkInspector.diarizedIsSymlink == false)
         #expect(await symlinkInspector.diarizedTotalSamples == 32_000)
         #expect(await symlinkInspector.diarizedChunk1FirstSample == 1200)
 
@@ -2886,5 +2972,157 @@ struct PostFlightPipelineTests {
         }
         #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Quarantine preserved transcript"])
         #expect(try db.radioScore(forFlight: flightID)?.overallScore == 93.0)
+
+        // 4) Direct TranscriptionService.transcribeBundle and transcribeAudioFile (persist: true) reject stale writes after concurrent speech/score append
+        struct PausingTranscriber: ChunkAudioTranscriber {
+            let gate: Gate
+            let text: String
+            func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
+                await gate.enterAndWaitRelease()
+                return [RawChunkTranscriptSegment(text: text, confidence: 0.95, startOffset: 0.1, endOffset: 0.8)]
+            }
+        }
+
+        // 4a) transcribeBundle suspended -> concurrent speech + score written -> resume -> staleTranscriptRevision & newer rows preserved
+        let txBundleGate = Gate()
+        let txBundleTask = Task {
+            try await transcriptionService.transcribeBundle(
+                sealedBundle,
+                chunkTranscriber: PausingTranscriber(gate: txBundleGate, text: "Stale bundle tx")
+            )
+        }
+        await txBundleGate.waitUntilEntered()
+        let newerBundleSpeech = TranscriptSegmentRecord(flightID: flightID, timestamp: t0.addingTimeInterval(6), text: "Newer speech during bundle tx", confidence: 0.95, audioStartTime: 6, audioEndTime: 7, flightPhase: "cruise", speaker: "pilot")
+        let newerBundleScore = RadioScoreRecord(flightID: flightID, pipelineID: "on_device", overallScore: 97.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "Live")
+        try db.savePostFlightAnalysis(flightID: flightID, segments: [newerBundleSpeech], radioScore: newerBundleScore)
+        await txBundleGate.release()
+        do {
+            _ = try await txBundleTask.value
+            Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision for direct transcribeBundle race")
+        } catch let error as RecordingDatabase.RecordingDatabaseError {
+            guard case .staleTranscriptRevision = error else {
+                Issue.record("Unexpected RecordingDatabaseError: \(error)")
+                return
+            }
+        }
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Newer speech during bundle tx"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 97.0)
+
+        // 4b) transcribeAudioFile suspended -> concurrent speech + score written -> resume -> staleTranscriptRevision & newer rows preserved
+        let txAudioGate = Gate()
+        let txAudioTask = Task {
+            try await transcriptionService.transcribeAudioFile(
+                flightID: flightID,
+                audioURL: sealedBundle.chunks[0].fileURL,
+                startedAt: t0,
+                chunkTranscriber: PausingTranscriber(gate: txAudioGate, text: "Stale audio tx")
+            )
+        }
+        await txAudioGate.waitUntilEntered()
+        let newerAudioSpeech = TranscriptSegmentRecord(flightID: flightID, timestamp: t0.addingTimeInterval(8), text: "Newer speech during audio tx", confidence: 0.95, audioStartTime: 8, audioEndTime: 9, flightPhase: "cruise", speaker: "pilot")
+        let newerAudioScore = RadioScoreRecord(flightID: flightID, pipelineID: "on_device", overallScore: 99.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "Live2")
+        try db.savePostFlightAnalysis(flightID: flightID, segments: [newerAudioSpeech], radioScore: newerAudioScore)
+        await txAudioGate.release()
+        do {
+            _ = try await txAudioTask.value
+            Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision for direct transcribeAudioFile race")
+        } catch let error as RecordingDatabase.RecordingDatabaseError {
+            guard case .staleTranscriptRevision = error else {
+                Issue.record("Unexpected RecordingDatabaseError: \(error)")
+                return
+            }
+        }
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Newer speech during audio tx"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 99.0)
+
+        // 5) deleteFlightData retains & increments revision so stale analysis starting at rev 0 cannot recreate deleted flight
+        let deleteFlightID = UUID()
+        let delWriter = try FlightBundleWriter(
+            rootDirectory: bundleRoot,
+            flightID: deleteFlightID,
+            sessionID: "20261207T061000Z_DEL",
+            source: .iphone,
+            startedAt: t0,
+            timeTrusted: true,
+            hasGPS: false
+        )
+        let delChunker = try ChunkedWAVRecorder(directoryURL: delWriter.bundleURL, chunkDurationSeconds: 1)
+        try await delChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 16_000, amplitude: 600))
+        _ = try await delChunker.finish(at: t0.addingTimeInterval(1))
+        try await delWriter.seal(endedAt: t0.addingTimeInterval(1))
+        let delBundle = try FlightBundleReader.read(bundleURL: delWriter.bundleURL, verifyChecksums: true)
+
+        let deleteGate = Gate()
+        let deleteTask = Task {
+            try await PostFlightPipeline.run(
+                bundle: delBundle,
+                recordingDB: db,
+                chunkTranscriber: CallCounterTranscriber(text: "Must not resurrect deleted flight"),
+                diarizer: PausingDiarizer(gate: deleteGate)
+            )
+        }
+        await deleteGate.waitUntilEntered()
+        try db.deleteFlightData(flightID: deleteFlightID)
+        await deleteGate.release()
+        do {
+            _ = try await deleteTask.value
+            Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision after deleteFlightData")
+        } catch let error as RecordingDatabase.RecordingDatabaseError {
+            guard case .staleTranscriptRevision = error else {
+                Issue.record("Unexpected RecordingDatabaseError after delete: \(error)")
+                return
+            }
+        }
+        #expect(try db.transcriptSegments(forFlight: deleteFlightID).isEmpty)
+        #expect(try db.radioScores(forFlight: deleteFlightID).isEmpty)
+
+        // 6) Cancellation while waiting for commitCriticalSection gate admission aborts without DB mutation
+
+        let commitGateBox = CommitGateBox()
+        let preCancelSeg = TranscriptSegmentRecord(flightID: flightID, timestamp: t0, text: "Preserved before commit gate", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let preCancelScore = RadioScoreRecord(flightID: flightID, pipelineID: "on_device", overallScore: 91.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "Gate")
+        try db.savePostFlightAnalysis(flightID: flightID, segments: [preCancelSeg], radioScore: preCancelScore)
+
+        let cancelCommitTask = Task.detached {
+            try await PostFlightPipeline.run(
+                bundle: sealedBundle,
+                recordingDB: db,
+                chunkTranscriber: CallCounterTranscriber(text: "Cancelled at commit gate N81234"),
+                commitCriticalSection: { _, operation in
+                    try commitGateBox.enterAndRun(operation)
+                }
+            )
+        }
+        await commitGateBox.waitUntilCommitEntered()
+        cancelCommitTask.cancel()
+        commitGateBox.releaseSemaphore.signal()
+        do {
+            _ = try await cancelCommitTask.value
+            Issue.record("Expected CancellationError when cancelled while waiting on commitCriticalSection")
+        } catch is CancellationError {
+            // Expected
+        }
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Preserved before commit gate"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 91.0)
+
+        // 7) FlightBundleReader.stitchVerifiedChunks rejects source swapped after read and leaves sentinel destination untouched
+        let stitchDest = dir.appendingPathComponent("stitched-sentinel.wav")
+        let sentinelData = Data("SENTINEL_UNTOUCHED".utf8)
+        try sentinelData.write(to: stitchDest)
+        try Data(contentsOf: altSwapWAV).write(to: sealedBundle.chunks[1].fileURL, options: .atomic)
+        do {
+            _ = try FlightBundleReader.stitchVerifiedChunks(
+                sealedBundle.chunks,
+                audioProtocol: sealedBundle.audioProtocol,
+                destinationURL: stitchDest
+            )
+            Issue.record("Expected FlightBundleError.checksumMismatch when chunk tampered before stitch")
+        } catch let error as FlightBundleError {
+            guard case .checksumMismatch = error else {
+                Issue.record("Unexpected FlightBundleError: \(error)")
+                return
+            }
+        }
+        #expect(try Data(contentsOf: stitchDest) == sentinelData)
     }
 }

@@ -473,6 +473,7 @@ nonisolated enum PostFlightPipeline {
 
         try Task.checkCancellation()
         let commit: () throws -> Void = {
+            try Task.checkCancellation()
             try recordingDB.savePostFlightAnalysis(
                 flightID: flightID,
                 segments: labeledSegments,

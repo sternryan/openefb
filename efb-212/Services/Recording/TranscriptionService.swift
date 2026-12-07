@@ -965,6 +965,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
         try Task.checkCancellation()
+        let capturedRevision: Int64? = persist ? try recordingDB.transcriptRevision(forFlight: bundle.manifest.flightID) : nil
         let staged = try FlightBundleReader.stageVerifiedBundle(bundle)
         defer { staged.cleanup() }
         return try await transcribeVerifiedBundle(
@@ -973,6 +974,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             locale: locale,
             chunkTranscriber: chunkTranscriber,
             persist: persist,
+            expectedTranscriptRevision: capturedRevision,
             onProgress: onProgress
         )
     }
@@ -985,11 +987,21 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         locale: Locale = Locale(identifier: "en-US"),
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         persist: Bool = true,
+        expectedTranscriptRevision: Int64? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
         let bundle = staged.bundle
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
         let flightID = bundle.manifest.flightID
+        let capturedRevision: Int64? = if persist {
+            if let expectedTranscriptRevision {
+                expectedTranscriptRevision
+            } else {
+                try recordingDB.transcriptRevision(forFlight: flightID)
+            }
+        } else {
+            nil
+        }
         let flightStart = BundleFormatting.parseUTC(bundle.manifest.startedAtUTC) ?? Date()
         let resolvedMarkers = phaseMarkers.isEmpty ? bundle.phaseMarkers : phaseMarkers
         let chunks = bundle.chunks.sorted { $0.fileName < $1.fileName }
@@ -1024,7 +1036,11 @@ actor TranscriptionService: TranscriptionServiceProtocol {
 
         try Task.checkCancellation()
         if persist {
-            try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: allSegments)
+            try recordingDB.replaceTranscriptSegments(
+                forFlight: flightID,
+                segments: allSegments,
+                expectedTranscriptRevision: capturedRevision
+            )
         }
         return allSegments
     }
@@ -1041,6 +1057,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         persist: Bool = true
     ) async throws -> [TranscriptSegmentRecord] {
         try Task.checkCancellation()
+        let capturedRevision: Int64? = persist ? try recordingDB.transcriptRevision(forFlight: flightID) : nil
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
         let raw = try await transcriber.transcribeChunk(at: audioURL, locale: locale)
         try Task.checkCancellation()
@@ -1053,7 +1070,11 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         )
         try Task.checkCancellation()
         if persist {
-            try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: segments)
+            try recordingDB.replaceTranscriptSegments(
+                forFlight: flightID,
+                segments: segments,
+                expectedTranscriptRevision: capturedRevision
+            )
         }
         return segments
     }

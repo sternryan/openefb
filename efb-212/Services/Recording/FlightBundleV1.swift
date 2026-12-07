@@ -627,14 +627,105 @@ nonisolated struct FlightBundleReader: Sendable {
         }
     }
 
+    /// Stitch verified chunks into one playable 16 kHz mono WAV while re-verifying every chunk's SHA-256
+    /// directly over the same opened file descriptor before atomically publishing to `destinationURL`.
+    static func stitchVerifiedChunks(
+        _ chunks: [VerifiedChunkInfo],
+        audioProtocol: BundleProtocolV1,
+        destinationURL: URL
+    ) throws -> TimeInterval {
+        let orderedChunks = chunks.sorted { $0.fileName < $1.fileName }
+        guard !orderedChunks.isEmpty else {
+            throw FlightBundleError.noAudioChunks(destinationURL.lastPathComponent)
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let tempURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempURL) }
+
+        let placeholderHeader = makeWAVHeader(
+            dataByteCount: 0,
+            sampleRate: audioProtocol.rate,
+            channels: audioProtocol.channels,
+            bitsPerSample: audioProtocol.sampwidth * 8
+        )
+        try placeholderHeader.write(to: tempURL)
+
+        let outHandle = try FileHandle(forUpdating: tempURL)
+        defer { try? outHandle.close() }
+        try outHandle.seekToEnd()
+
+        var totalPCMBytes: UInt32 = 0
+        for chunk in orderedChunks {
+            let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
+            guard !expectedSHA.isEmpty else {
+                throw FlightBundleError.invalidManifest("Missing SHA-256 digest for chunk \(chunk.fileName).")
+            }
+
+            let resolvedSource = chunk.fileURL.resolvingSymlinksInPath()
+            let sourceValues = try resolvedSource.resourceValues(forKeys: [.isRegularFileKey])
+            guard sourceValues.isRegularFile == true else {
+                throw FlightBundleError.invalidManifest("Chunk \(chunk.fileName) does not resolve to a regular file.")
+            }
+
+            let inHandle = try FileHandle(forReadingFrom: resolvedSource)
+            defer { try? inHandle.close() }
+
+            var hasher = SHA256()
+            let headerData = try inHandle.read(upToCount: 44) ?? Data()
+            guard headerData.count == 44,
+                  String(data: headerData.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+                  String(data: headerData.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+                throw FlightBundleError.invalidWAVHeader(chunk.fileName)
+            }
+            hasher.update(data: headerData)
+
+            while true {
+                let block = try inHandle.read(upToCount: 65_536) ?? Data()
+                if block.isEmpty { break }
+                hasher.update(data: block)
+                try outHandle.write(contentsOf: block)
+                totalPCMBytes &+= UInt32(block.count)
+            }
+
+            let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actualSHA == expectedSHA else {
+                throw FlightBundleError.checksumMismatch(fileName: chunk.fileName, expected: expectedSHA, actual: actualSHA)
+            }
+        }
+
+        try outHandle.seek(toOffset: 0)
+        let finalHeader = makeWAVHeader(
+            dataByteCount: totalPCMBytes,
+            sampleRate: audioProtocol.rate,
+            channels: audioProtocol.channels,
+            bitsPerSample: audioProtocol.sampwidth * 8
+        )
+        try outHandle.write(contentsOf: finalHeader)
+        try outHandle.synchronize()
+        try outHandle.close()
+
+        if fm.fileExists(atPath: destinationURL.path) {
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: destinationURL)
+        }
+
+        let bytesPerSecond = Double(max(1, audioProtocol.rate * audioProtocol.channels * audioProtocol.sampwidth))
+        return Double(totalPCMBytes) / bytesPerSecond
+    }
+
     /// Stitch all verified WAV chunks in a bundle sequentially into one playable 16 kHz mono WAV file.
     static func stitchChunksToWAV(bundleURL: URL, destinationURL: URL) throws -> TimeInterval {
         let loaded = try read(bundleURL: bundleURL, verifyChecksums: true)
         guard !loaded.chunks.isEmpty else {
             throw FlightBundleError.noAudioChunks(loaded.manifest.sessionID)
         }
-        _ = try stitchWAVFiles(
-            loaded.chunks.map(\.fileURL),
+        _ = try stitchVerifiedChunks(
+            loaded.chunks,
             audioProtocol: loaded.audioProtocol,
             destinationURL: destinationURL
         )

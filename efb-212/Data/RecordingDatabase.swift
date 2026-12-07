@@ -413,11 +413,26 @@ final class RecordingDatabase: @unchecked Sendable {
 
     /// Atomically replace all transcript segments for a flight and invalidate derived radio scores
     /// so stale scores can never pair with a newly written transcript.
-    nonisolated func replaceTranscriptSegments(forFlight flightID: UUID, segments: [TranscriptSegmentRecord]) throws {
+    nonisolated func replaceTranscriptSegments(
+        forFlight flightID: UUID,
+        segments: [TranscriptSegmentRecord],
+        expectedTranscriptRevision: Int64? = nil
+    ) throws {
         for seg in segments where seg.flightID != flightID {
             throw RecordingDatabaseError.flightIDMismatch(expected: flightID, actual: seg.flightID, table: "transcript_segments")
         }
         try dbPool.write { db in
+            try Task.checkCancellation()
+            if let expectedTranscriptRevision {
+                let actual = try Self.currentTranscriptRevision(in: db, flightID: flightID)
+                guard actual == expectedTranscriptRevision else {
+                    throw RecordingDatabaseError.staleTranscriptRevision(
+                        flightID: flightID,
+                        expected: expectedTranscriptRevision,
+                        actual: actual
+                    )
+                }
+            }
             try db.execute(
                 sql: "DELETE FROM transcript_segments WHERE flightID = ? AND substr(text, 1, 14) != '[INTERRUPTION:'",
                 arguments: [flightID]
@@ -455,6 +470,7 @@ final class RecordingDatabase: @unchecked Sendable {
             )
         }
         try dbPool.write { db in
+            try Task.checkCancellation()
             if let expectedTranscriptRevision {
                 let actual = try Self.currentTranscriptRevision(in: db, flightID: flightID)
                 guard actual == expectedTranscriptRevision else {
@@ -684,7 +700,8 @@ final class RecordingDatabase: @unchecked Sendable {
             try db.execute(sql: "DELETE FROM phase_markers WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM bundle_events WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM radio_scores WHERE flightID = ?", arguments: [flightID])
-            try db.execute(sql: "DELETE FROM flight_transcript_revisions WHERE flightID = ?", arguments: [flightID])
+            // Retain and bump the revision counter so pre-deletion stale jobs cannot recreate deleted flight data.
+            try Self.bumpTranscriptRevision(in: db, flightID: flightID)
         }
     }
 }
