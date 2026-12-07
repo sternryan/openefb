@@ -269,10 +269,44 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
     }
 
+    private static func isSentenceDelimiter<S: StringProtocol>(at idx: S.Index, in text: S) -> Bool {
+        let ch = text[idx]
+        if ch == ";" || ch == "!" || ch == "?" {
+            return true
+        }
+        guard ch == "." else { return false }
+        let prevIsDigit = idx > text.startIndex && text[text.index(before: idx)].isNumber
+        let nextIdx = text.index(after: idx)
+        let nextIsDigit = nextIdx < text.endIndex && text[nextIdx].isNumber
+        return !(prevIsDigit && nextIsDigit)
+    }
+
+    private static func lastSentenceDelimiterIndex<S: StringProtocol>(in text: S) -> S.Index? {
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            idx = text.index(before: idx)
+            if isSentenceDelimiter(at: idx, in: text) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private static func firstSentenceDelimiterIndex<S: StringProtocol>(in text: S) -> S.Index? {
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if isSentenceDelimiter(at: idx, in: text) {
+                return idx
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+
     private static func isMatchRefused(in text: String, matchRange: Range<String.Index>) -> Bool {
         let prefix = text[..<matchRange.lowerBound]
         let sentencePrefix: Substring
-        if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+        if let delimIdx = lastSentenceDelimiterIndex(in: prefix) {
             sentencePrefix = prefix[prefix.index(after: delimIdx)...]
         } else {
             sentencePrefix = prefix
@@ -310,7 +344,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
         let suffix = text[matchRange.upperBound...]
         let clauseSuffix: Substring
-        if let delimIdx = suffix.firstIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+        if let delimIdx = firstSentenceDelimiterIndex(in: suffix) {
             clauseSuffix = suffix[..<delimIdx]
         } else {
             clauseSuffix = suffix
@@ -329,7 +363,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
     private static func isProhibitedInstruction(in text: String, matchRange: Range<String.Index>) -> Bool {
         let prefix = text[..<matchRange.lowerBound]
         let sentencePrefix: Substring
-        if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+        if let delimIdx = lastSentenceDelimiterIndex(in: prefix) {
             sentencePrefix = prefix[prefix.index(after: delimIdx)...]
         } else {
             sentencePrefix = prefix
@@ -370,7 +404,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
     private static func isRequestOrQuery(in text: String, matchRange: Range<String.Index>) -> Bool {
         let prefix = text[..<matchRange.lowerBound]
         let sentencePrefix: Substring
-        if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+        if let delimIdx = lastSentenceDelimiterIndex(in: prefix) {
             sentencePrefix = prefix[prefix.index(after: delimIdx)...]
         } else {
             sentencePrefix = prefix
@@ -440,13 +474,16 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
 
         let suffix = text[matchRange.upperBound...]
-        for ch in suffix {
-            if ch == "?" {
+        let searchEnd = firstSentenceDelimiterIndex(in: suffix) ?? suffix.endIndex
+        var sIdx = suffix.startIndex
+        while sIdx < searchEnd {
+            if suffix[sIdx] == "?" {
                 return true
             }
-            if ch == "." || ch == ";" || ch == "!" {
-                break
-            }
+            sIdx = suffix.index(after: sIdx)
+        }
+        if searchEnd < suffix.endIndex && suffix[searchEnd] == "?" {
+            return true
         }
         return false
     }
@@ -477,7 +514,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
             let prefix = text[..<markerRange.lowerBound]
             let sentencePrefix: Substring
-            if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+            if let delimIdx = lastSentenceDelimiterIndex(in: prefix) {
                 sentencePrefix = prefix[prefix.index(after: delimIdx)...]
             } else {
                 sentencePrefix = prefix
@@ -541,6 +578,15 @@ nonisolated struct RadioScoreCalculator: Sendable {
                runwayMatch.numberOfRanges >= 3,
                let wsRange = Range(runwayMatch.range(at: 1), in: tail),
                let designatorRange = Range(runwayMatch.range(at: 2), in: tail) {
+                let tailAfterWS = String(tail[wsRange.upperBound...])
+                if let explicitReplacement = extractRunwayMentions(from: tailAfterWS, regex: pilotRunwayRegex).first,
+                   explicitReplacement.range.lowerBound == tailAfterWS.startIndex,
+                   explicitReplacement.action != nil {
+                    let wsChars = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
+                    let advanceChars = tailAfterWS.distance(from: tailAfterWS.startIndex, to: explicitReplacement.range.upperBound)
+                    searchOffset = text.index(markerRange.upperBound, offsetBy: wsChars + advanceChars)
+                    continue
+                }
                 let designator = String(tail[designatorRange])
                 let canonicalPrefix: String
                 switch lastPriorRunway.action {
@@ -645,7 +691,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         guard idx < limit else { return "" }
 
         let tail = text[idx..<limit]
-        let sentenceEnd = tail.firstIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) ?? limit
+        let sentenceEnd = firstSentenceDelimiterIndex(in: tail) ?? limit
         let bounded = String(text[idx..<sentenceEnd])
 
         if let runwayRegex,
@@ -1125,7 +1171,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
                 pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d)"
             } else {
-                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)(?![0-9a-z]|\\.\\d)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z.])\(escaped)(?![0-9a-z]|\\.\\d))"
+                let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)"
+                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z.])\(escaped)\(nonAltitudeUnitLookahead))"
             }
         }
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {

@@ -955,6 +955,36 @@ struct PostFlightPipelineTests {
         #expect(negStatement.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
         #expect(calc.score(segments: negStatement).readbackAccuracyScore == 100.0)
 
+        // Decimal frequencies inside corrections (e.g., 124.75) are not truncated at the decimal dot
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, 124.7, correction, 124.75", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "approach", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, 124.75, correction, 124.7", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Pilot speed readback ("maintaining 180 knots") cannot satisfy altitude clearance ("Maintain 180 feet")
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 180 feet", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 180 knots", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "approach", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 180 feet", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 180 feet", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Runway-first replacement with explicit action ("runway 28, cleared to land") preserves the explicit action
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Hold short of runway 27, correction, runway 28, cleared to land", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "landing", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, holding short of runway 28", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "landing", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Hold short of runway 27, correction, runway 28, cleared to land", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "landing", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, cleared to land runway 28", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "landing", speaker: "pilot"),
+        ]) == 100.0)
+
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -3497,6 +3527,85 @@ struct PostFlightPipelineTests {
         #expect(activeURLUnwrapped.standardizedFileURL != replayA.standardizedFileURL)
         #expect(abs(replayDuration - 1.0) < 0.05)
         #expect(!FileManager.default.fileExists(atPath: stagedReplayA.stagingRootURL.path))
+
+        // Gated async ReplayViewModel.loadFlight stages off MainActor and releases staged audio if cleanup() cancels load
+        let cancelSrc = prodRecordings.appendingPathComponent("replay-cancel-src.wav")
+        try FileManager.default.copyItem(at: originalChunk1Backup, to: cancelSrc)
+
+        actor AsyncStageGate {
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+            private var entered = false
+            private var released = false
+            private(set) var stagedRootURL: URL?
+
+            func waitEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enteredCont = $0 }
+            }
+            func recordStagedRoot(_ url: URL?) async {
+                stagedRootURL = url
+                entered = true
+                enteredCont?.resume()
+                enteredCont = nil
+                if released { return }
+                await withCheckedContinuation { releaseCont = $0 }
+            }
+            func release() {
+                released = true
+                releaseCont?.resume()
+                releaseCont = nil
+            }
+        }
+
+        let stageGate = AsyncStageGate()
+        let cancelRecordID = UUID()
+        let cancelContainer = try ModelContainer(
+            for: SchemaV1.FlightRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let cancelAppState = await MainActor.run { AppState() }
+        await cancelAppState.runStartupRecoveryIfNeeded(
+            modelContainer: cancelContainer,
+            recordingsDirectory: prodRecordings,
+            bundlesDirectory: emptyRoot,
+            recordingDatabase: db
+        )
+        let vm = await MainActor.run { ReplayViewModel() }
+        let cancelRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
+            let r = SchemaV1.FlightRecord()
+            r.id = cancelRecordID
+            r.audioFileURL = "efb-212/recordings/replay-cancel-src.wav"
+            return r
+        }
+
+        let activeLoadTask = try #require(
+            await MainActor.run {
+                vm.loadFlight(flightRecord: cancelRecord, appState: cancelAppState, recordingDatabase: db) { storedPath in
+                    let staged = ReplayViewModel.stageTrustedAudio(
+                        storedPath: storedPath,
+                        recordingsRoot: prodRecordings,
+                        appSupportRoot: prodAppSupport
+                    )
+                    await stageGate.recordStagedRoot(staged?.stagingRootURL)
+                    return staged
+                }
+            }
+        )
+        await stageGate.waitEntered()
+        let lateStagedRoot = try #require(await stageGate.stagedRootURL)
+        #expect(FileManager.default.fileExists(atPath: lateStagedRoot.path))
+        #expect(await MainActor.run { vm.isLoading } == true)
+
+        await MainActor.run {
+            vm.cleanup()
+        }
+        await stageGate.release()
+        await activeLoadTask.value
+
+        #expect(await MainActor.run { vm.isLoading } == false)
+        #expect(await MainActor.run { vm.replayEngine.activeAudioURL } == nil)
+        #expect(!FileManager.default.fileExists(atPath: lateStagedRoot.path))
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {
@@ -4401,6 +4510,111 @@ struct PostFlightPipelineTests {
         #expect(try db.transcriptSegments(forFlight: fifoChunkFlightID).map(\.text) == ["Preserved before FIFO chunk"])
         #expect(try db.radioScore(forFlight: fifoChunkFlightID)?.overallScore == 87.0)
         #expect(try db.transcriptRevision(forFlight: fifoChunkFlightID) == fifoChunkRevBefore)
+
+        // 10d) Sealed bundle missing chunk .done.json receipt fails verification before transcription and preserves DB
+        let missingReceiptFlightID = UUID()
+        let mrWriter = try FlightBundleWriter(
+            rootDirectory: fifoChunkBundlesRoot,
+            flightID: missingReceiptFlightID,
+            sessionID: "20261207T063200Z_MISSINGRECEIPT",
+            source: .iphone,
+            startedAt: t0,
+            timeTrusted: true,
+            hasGPS: false
+        )
+        let mrChunker = try ChunkedWAVRecorder(directoryURL: mrWriter.bundleURL, chunkDurationSeconds: 1)
+        try await mrChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 16_000, amplitude: 710))
+        _ = try await mrChunker.finish(at: t0.addingTimeInterval(1))
+        try await mrWriter.seal(endedAt: t0.addingTimeInterval(1))
+        try FileManager.default.removeItem(at: mrWriter.bundleURL.appendingPathComponent("chunk-00000000.wav.done.json"))
+
+        let mrSeedSeg = TranscriptSegmentRecord(flightID: missingReceiptFlightID, timestamp: t0, text: "Preserved before missing receipt", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let mrSeedScore = RadioScoreRecord(flightID: missingReceiptFlightID, pipelineID: "on_device", overallScore: 89.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "MRSeed")
+        try db.savePostFlightAnalysis(flightID: missingReceiptFlightID, segments: [mrSeedSeg], radioScore: mrSeedScore)
+        let mrRevBefore = try db.transcriptRevision(forFlight: missingReceiptFlightID)
+
+        let mrTranscriber = CallCounterTranscriber(text: "Must never transcribe missing-receipt sealed bundle")
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: missingReceiptFlightID,
+                startedAt: t0,
+                fallbackAudioURL: fallbackAudioURL,
+                trustedAudioRoot: dir,
+                recordingDB: db,
+                bundlesDirectory: fifoChunkBundlesRoot,
+                chunkTranscriber: mrTranscriber,
+                commitCriticalSection: Self.allowCommit
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed when sealed chunk receipt is missing")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected error for missing receipt: \(error)")
+                return
+            }
+        }
+        #expect(await mrTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: missingReceiptFlightID).map(\.text) == ["Preserved before missing receipt"])
+        #expect(try db.radioScore(forFlight: missingReceiptFlightID)?.overallScore == 89.0)
+        #expect(try db.transcriptRevision(forFlight: missingReceiptFlightID) == mrRevBefore)
+
+        // 10e) Checked 64-bit WAV RIFF limit rejects overflows and preserves existing stitched destination
+        let exactLimitSum = try FlightBundleReader.checkedAccumulateWAVPCMBytes(
+            current: FlightBundleReader.maxWAVPCMByteCount - 10,
+            adding: 10,
+            context: "exact-riff-limit"
+        )
+        #expect(exactLimitSum == FlightBundleReader.maxWAVPCMByteCount)
+
+        do {
+            _ = try FlightBundleReader.checkedAccumulateWAVPCMBytes(
+                current: FlightBundleReader.maxWAVPCMByteCount,
+                adding: 1,
+                context: "riff-overflow"
+            )
+            Issue.record("Expected FlightBundleError.invalidWAVHeader when exceeding RIFF 32-bit PCM limit")
+        } catch let error as FlightBundleError {
+            guard case .invalidWAVHeader = error else {
+                Issue.record("Unexpected error on RIFF limit overflow: \(error)")
+                return
+            }
+        }
+
+        do {
+            _ = try FlightBundleReader.checkedAccumulateWAVPCMBytes(
+                current: Int64.max - 4,
+                adding: 16,
+                context: "int64-overflow"
+            )
+            Issue.record("Expected FlightBundleError.invalidWAVHeader on Int64 overflow")
+        } catch let error as FlightBundleError {
+            guard case .invalidWAVHeader = error else {
+                Issue.record("Unexpected error on Int64 overflow: \(error)")
+                return
+            }
+        }
+
+        let halfLimitFileBytes = (FlightBundleReader.maxWAVPCMByteCount / 2) + 44 + 100
+        let oversizedReceiptA = ChunkReceiptV1(bytes: halfLimitFileBytes, frames: 1, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil)
+        let oversizedReceiptB = ChunkReceiptV1(bytes: halfLimitFileBytes, frames: 1, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:01Z", endedUTC: "2026-12-07T00:00:02Z", salvaged: nil)
+        let oversizedChunks = [
+            VerifiedChunkInfo(fileName: "chunk-00000000.wav", fileURL: sealedBundle.chunks[0].fileURL, receipt: oversizedReceiptA, frames: 1, bytes: halfLimitFileBytes, sha256: refChunk0.sha256, receiptVerified: true),
+            VerifiedChunkInfo(fileName: "chunk-00000001.wav", fileURL: sealedBundle.chunks[0].fileURL, receipt: oversizedReceiptB, frames: 1, bytes: halfLimitFileBytes, sha256: refChunk0.sha256, receiptVerified: true),
+        ]
+        do {
+            _ = try FlightBundleReader.stitchVerifiedChunks(
+                oversizedChunks,
+                audioProtocol: sealedBundle.audioProtocol,
+                destinationURL: stitchDest,
+                bundleDirectoryURL: sealedBundle.directoryURL
+            )
+            Issue.record("Expected FlightBundleError.invalidWAVHeader when combined chunks exceed 4 GiB RIFF limit")
+        } catch let error as FlightBundleError {
+            guard case .invalidWAVHeader = error else {
+                Issue.record("Unexpected error stitching oversized RIFF chunks: \(error)")
+                return
+            }
+        }
+        #expect(try Data(contentsOf: stitchDest) == sentinelData)
 
         // 11) Deletion while the FIRST commitCriticalSection entry gate is held cannot resurrect deleted flight data
         let entryDeleteFlightID = UUID()

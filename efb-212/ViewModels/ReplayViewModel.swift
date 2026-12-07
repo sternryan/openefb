@@ -35,6 +35,9 @@ final class ReplayViewModel {
     /// Error message if flight data load fails
     var loadError: String?
 
+    private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+
     // MARK: - Constants
 
     /// Available playback speeds per user decision
@@ -109,37 +112,69 @@ final class ReplayViewModel {
         )
     }
 
-    /// Load flight data from RecordingDatabase and optional audio file.
-    /// Stages audioFileURL strictly within Application Support/efb-212/recordings/ before opening playback.
-    func loadFlight(flightRecord: SchemaV1.FlightRecord, appState: AppState) {
+    /// Load flight data from RecordingDatabase and stage any optional audio file off the main actor.
+    /// Stages audioFileURL strictly within Application Support/efb-212/recordings/ before attaching playback.
+    @discardableResult
+    func loadFlight(
+        flightRecord: SchemaV1.FlightRecord,
+        appState: AppState,
+        recordingDatabase: RecordingDatabase? = nil,
+        audioStager: (@Sendable (String?) async -> StagedAudioFile?)? = nil
+    ) -> Task<Void, Never>? {
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+        let myGen = loadGeneration
+
+        replayEngine.cleanup()
         isLoading = true
         loadError = nil
 
         guard !appState.isFlightQuarantined(flightRecord.id) else {
             loadError = "Flight replay is unavailable while recovery quarantine is active."
             isLoading = false
-            return
+            return nil
         }
 
-        guard let recordingDB = appState.getOrCreateRecordingDatabase() else {
+        guard let recordingDB = recordingDatabase ?? appState.getOrCreateRecordingDatabase() else {
             loadError = "Could not access recording database."
             isLoading = false
-            return
+            return nil
         }
 
-        let stagedAudio = Self.stageTrustedAudio(storedPath: flightRecord.audioFileURL)
-
-        do {
-            try replayEngine.loadFlight(
-                flightID: flightRecord.id,
-                recordingDB: recordingDB,
-                stagedAudio: stagedAudio
-            )
-            isLoading = false
-        } catch {
-            loadError = "Failed to load flight data: \(error.localizedDescription)"
-            isLoading = false
+        let flightID = flightRecord.id
+        let storedAudioPath = flightRecord.audioFileURL
+        let stager: @Sendable (String?) async -> StagedAudioFile? = audioStager ?? { path in
+            Self.stageTrustedAudio(storedPath: path)
         }
+
+        let task = Task { [weak self] in
+            let stagedAudio = await Task.detached(priority: .userInitiated) {
+                await stager(storedAudioPath)
+            }.value
+
+            guard let self,
+                  !Task.isCancelled,
+                  self.loadGeneration == myGen,
+                  !appState.isFlightQuarantined(flightID) else {
+                stagedAudio?.cleanup()
+                return
+            }
+
+            do {
+                try self.replayEngine.loadFlight(
+                    flightID: flightID,
+                    recordingDB: recordingDB,
+                    stagedAudio: stagedAudio
+                )
+                self.isLoading = false
+            } catch {
+                self.loadError = "Failed to load flight data: \(error.localizedDescription)"
+                self.isLoading = false
+            }
+        }
+        loadTask = task
+        return task
     }
 
     /// Toggle play/pause state.
@@ -167,8 +202,12 @@ final class ReplayViewModel {
         autoFollow = true
     }
 
-    /// Release resources when leaving replay view.
+    /// Release resources and cancel any in-flight background audio staging when leaving replay view.
     func cleanup() {
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        isLoading = false
         replayEngine.cleanup()
     }
 }

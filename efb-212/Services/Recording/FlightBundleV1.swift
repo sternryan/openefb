@@ -510,6 +510,20 @@ nonisolated struct FlightBundleReader: Sendable {
             )
         }
 
+        if verifyChecksums && manifest.sealed {
+            for chunk in verifiedChunks {
+                guard let receipt = chunk.receipt,
+                      !receipt.sha256.isEmpty,
+                      receipt.bytes > 0,
+                      chunk.receiptVerified,
+                      chunk.bytes == receipt.bytes else {
+                    throw FlightBundleError.invalidManifest(
+                        "Sealed bundle chunk \(chunk.fileName) is missing a valid verified receipt."
+                    )
+                }
+            }
+        }
+
         // Build complete regular-file inventory (excluding .part and hidden files) for sync protocol
         var inventory: [BundleFileEntry] = []
         var totalBytes: Int64 = 0
@@ -623,13 +637,13 @@ nonisolated struct FlightBundleReader: Sendable {
             throw FlightBundleError.invalidManifest("Chunk \(name) is outside pinned bundle directory.")
         }
 
-        let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
-        guard !expectedSHA.isEmpty else {
-            throw FlightBundleError.invalidManifest("Missing SHA-256 digest for chunk \(name).")
+        guard let receipt = chunk.receipt,
+              !receipt.sha256.isEmpty,
+              receipt.bytes > 0 else {
+            throw FlightBundleError.invalidManifest("Sealed chunk \(name) is missing a valid receipt.")
         }
-
-        let candidateBytes = (chunk.receipt?.bytes ?? 0) > 0 ? (chunk.receipt?.bytes ?? 0) : chunk.bytes
-        let expectedBytes: Int64? = candidateBytes > 0 ? candidateBytes : nil
+        let expectedSHA = receipt.sha256.lowercased()
+        let expectedBytes: Int64? = receipt.bytes
 
         let fd = name.withCString { cName in
             Darwin.openat(bundleDirFD, cName, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
@@ -958,6 +972,27 @@ nonisolated struct FlightBundleReader: Sendable {
         }
     }
 
+    /// Maximum PCM payload bytes representable in a 32-bit RIFF WAV container (`UInt32.max - 36`).
+    static let maxWAVPCMByteCount: Int64 = Int64(UInt32.max) - 36
+
+    /// Checked 64-bit accumulator enforcing that WAV PCM payload size never wraps or exceeds `maxWAVPCMByteCount`.
+    static func checkedAccumulateWAVPCMBytes(
+        current: Int64,
+        adding: Int64,
+        context: String
+    ) throws -> Int64 {
+        guard current >= 0, adding >= 0 else {
+            throw FlightBundleError.invalidWAVHeader("\(context) has negative PCM byte count.")
+        }
+        let (sum, overflow) = current.addingReportingOverflow(adding)
+        guard !overflow, sum <= maxWAVPCMByteCount else {
+            throw FlightBundleError.invalidWAVHeader(
+                "\(context) exceeds maximum RIFF WAV PCM byte limit (\(maxWAVPCMByteCount))."
+            )
+        }
+        return sum
+    }
+
     /// Stitch verified chunks into one playable 16 kHz mono WAV while re-verifying every opened regular-file
     /// descriptor's byte count and SHA-256 directly as bytes stream before atomically publishing to `destinationURL`.
     static func stitchVerifiedChunks(
@@ -969,6 +1004,16 @@ nonisolated struct FlightBundleReader: Sendable {
         let orderedChunks = chunks.sorted { $0.fileName < $1.fileName }
         guard !orderedChunks.isEmpty else {
             throw FlightBundleError.noAudioChunks(destinationURL.lastPathComponent)
+        }
+
+        var expectedTotalPCMBytes: Int64 = 0
+        for chunk in orderedChunks {
+            let chunkPCM = max(Int64(0), (chunk.receipt?.bytes ?? chunk.bytes) - 44)
+            expectedTotalPCMBytes = try checkedAccumulateWAVPCMBytes(
+                current: expectedTotalPCMBytes,
+                adding: chunkPCM,
+                context: chunk.fileName
+            )
         }
 
         let baseDirURL = bundleDirectoryURL ?? orderedChunks[0].fileURL.deletingLastPathComponent()
@@ -1000,7 +1045,7 @@ nonisolated struct FlightBundleReader: Sendable {
         defer { try? outHandle.close() }
         try outHandle.seekToEnd()
 
-        var totalPCMBytes: UInt32 = 0
+        var totalPCMBytes: Int64 = 0
         for chunk in orderedChunks {
             let (inHandle, expectedBytes, expectedSHA) = try openVerifiedRegularSourceFD(
                 for: chunk,
@@ -1044,9 +1089,13 @@ nonisolated struct FlightBundleReader: Sendable {
                 let block = try inHandle.read(upToCount: maxRead) ?? Data()
                 if block.isEmpty { break }
                 totalBytesRead += Int64(block.count)
+                totalPCMBytes = try checkedAccumulateWAVPCMBytes(
+                    current: totalPCMBytes,
+                    adding: Int64(block.count),
+                    context: chunk.fileName
+                )
                 hasher.update(data: block)
                 try outHandle.write(contentsOf: block)
-                totalPCMBytes &+= UInt32(block.count)
             }
 
             if let expectedBytes, totalBytesRead != expectedBytes {
@@ -1063,7 +1112,7 @@ nonisolated struct FlightBundleReader: Sendable {
 
         try outHandle.seek(toOffset: 0)
         let finalHeader = makeWAVHeader(
-            dataByteCount: totalPCMBytes,
+            dataByteCount: UInt32(totalPCMBytes),
             sampleRate: audioProtocol.rate,
             channels: audioProtocol.channels,
             bitsPerSample: audioProtocol.sampwidth * 8
@@ -1126,7 +1175,7 @@ nonisolated struct FlightBundleReader: Sendable {
         defer { try? outHandle.close() }
         try outHandle.seekToEnd()
 
-        var totalPCMBytes: UInt32 = 0
+        var totalPCMBytes: Int64 = 0
         for chunkURL in chunkURLs {
             let inHandle = try FileHandle(forReadingFrom: chunkURL)
             defer { try? inHandle.close() }
@@ -1142,15 +1191,19 @@ nonisolated struct FlightBundleReader: Sendable {
             while true {
                 let block = try inHandle.read(upToCount: 65_536) ?? Data()
                 if block.isEmpty { break }
+                totalPCMBytes = try checkedAccumulateWAVPCMBytes(
+                    current: totalPCMBytes,
+                    adding: Int64(block.count),
+                    context: chunkURL.lastPathComponent
+                )
                 try outHandle.write(contentsOf: block)
-                totalPCMBytes &+= UInt32(block.count)
             }
         }
 
         // Patch final RIFF + data sizes in 44-byte header
         try outHandle.seek(toOffset: 0)
         let finalHeader = makeWAVHeader(
-            dataByteCount: totalPCMBytes,
+            dataByteCount: UInt32(totalPCMBytes),
             sampleRate: audioProtocol.rate,
             channels: audioProtocol.channels,
             bitsPerSample: audioProtocol.sampwidth * 8
@@ -1178,7 +1231,7 @@ nonisolated struct FlightBundleReader: Sendable {
         var header = Data(capacity: 44)
         let byteRate = UInt32(sampleRate * channels * (bitsPerSample / 8))
         let blockAlign = UInt16(channels * (bitsPerSample / 8))
-        let riffSize = UInt32(36) &+ dataByteCount
+        let riffSize = UInt32(36) + min(dataByteCount, UInt32.max - 36)
 
         header.append(contentsOf: "RIFF".utf8)
         header.appendLittleEndian(riffSize)
