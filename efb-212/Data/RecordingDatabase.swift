@@ -449,12 +449,13 @@ final class RecordingDatabase: @unchecked Sendable {
 
     /// Atomically replace speaker-labeled transcript segments and save the matching radio score
     /// in a single SQLite write transaction so failed/cancelled runs cannot leave mismatched state.
+    @discardableResult
     nonisolated func savePostFlightAnalysis(
         flightID: UUID,
         segments: [TranscriptSegmentRecord],
         radioScore: RadioScoreRecord,
         expectedTranscriptRevision: Int64? = nil
-    ) throws {
+    ) throws -> Int {
         for seg in segments where seg.flightID != flightID {
             throw RecordingDatabaseError.flightIDMismatch(
                 expected: flightID,
@@ -469,7 +470,7 @@ final class RecordingDatabase: @unchecked Sendable {
                 table: "radio_scores"
             )
         }
-        try dbPool.write { db in
+        return try dbPool.write { db in
             try Task.checkCancellation()
             if let expectedTranscriptRevision {
                 let actual = try Self.currentTranscriptRevision(in: db, flightID: flightID)
@@ -494,6 +495,9 @@ final class RecordingDatabase: @unchecked Sendable {
             )
             try radioScore.insert(db)
             try Self.bumpTranscriptRevision(in: db, flightID: flightID)
+            return try TranscriptSegmentRecord
+                .filter(Column("flightID") == flightID)
+                .fetchCount(db)
         }
     }
 

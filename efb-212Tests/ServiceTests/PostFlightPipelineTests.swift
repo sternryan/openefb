@@ -88,7 +88,9 @@ struct PostFlightPipelineTests {
                 return false
             }
             if shouldWait {
-                _ = releaseSemaphore.wait(timeout: .now() + 10)
+                if releaseSemaphore.wait(timeout: .now() + 10) == .timedOut {
+                    throw NSError(domain: "CommitGateBox", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for releaseSemaphore"])
+                }
             }
             try operation()
         }
@@ -242,19 +244,35 @@ struct PostFlightPipelineTests {
         #expect(resolved[0] == .unknown)
         #expect(resolved[2] == .atc)
 
-        // Exact text-length tie between two pilot-like speakers deterministically picks lowest speakerID across repeated runs
-        let tieDiar = [
-            DiarizationSegment(speakerID: 3, startTime: 0, endTime: 2, confidence: 0.9),
-            DiarizationSegment(speakerID: 1, startTime: 3, endTime: 5, confidence: 0.9),
+        // Unequal length with identical pilot cue favors earlier speaker when speaker 0 has extra neutral words (proves not "pick last")
+        let earlierLongerSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger loud and clear sir", confidence: 0.9, audioStartTime: 0.5, audioEndTime: 1.5, flightPhase: "takeoff"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger", confidence: 0.9, audioStartTime: 5.2, audioEndTime: 8.5, flightPhase: "departure"),
         ]
+        let earlierWins = mapper.mapSpeakers(diarizationSegments: diarSegments, transcriptSegments: earlierLongerSegs)
+        #expect(earlierWins[0] == .pilot)
+        #expect(earlierWins[1] == .unknown)
+
+        // Exact text-length tie between two pilot-like speakers deterministically picks lowest speakerID in BOTH orderings
         let tieSegs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Roger wilco", confidence: 0.9, audioStartTime: 0.2, audioEndTime: 1.8, flightPhase: "cruise"),
             TranscriptSegmentRecord(flightID: flightID, text: "Roger wilco", confidence: 0.9, audioStartTime: 3.2, audioEndTime: 4.8, flightPhase: "cruise"),
         ]
-        for _ in 0..<5 {
-            let tieMap = mapper.mapSpeakers(diarizationSegments: tieDiar, transcriptSegments: tieSegs)
-            #expect(tieMap[1] == .pilot)
-            #expect(tieMap[3] == .unknown)
+        for tieDiar in [
+            [
+                DiarizationSegment(speakerID: 3, startTime: 0, endTime: 2, confidence: 0.9),
+                DiarizationSegment(speakerID: 1, startTime: 3, endTime: 5, confidence: 0.9),
+            ],
+            [
+                DiarizationSegment(speakerID: 1, startTime: 0, endTime: 2, confidence: 0.9),
+                DiarizationSegment(speakerID: 3, startTime: 3, endTime: 5, confidence: 0.9),
+            ],
+        ] {
+            for _ in 0..<5 {
+                let tieMap = mapper.mapSpeakers(diarizationSegments: tieDiar, transcriptSegments: tieSegs)
+                #expect(tieMap[1] == .pilot)
+                #expect(tieMap[3] == .unknown)
+            }
         }
 
         // applySpeakerMapping MUST preserve resolved .unknown on colliding speaker 0 (not reclassify "Roger" as .pilot)
@@ -294,6 +312,7 @@ struct PostFlightPipelineTests {
                 usedFallback: false
             )
         )
+        try #require(splitAnnotated.count == 3)
         #expect(splitAnnotated[0].speaker == SpeakerRole.unknown.rawValue)
         #expect(splitAnnotated[1].speaker == SpeakerRole.pilot.rawValue)
         #expect(splitAnnotated[2].speaker == SpeakerRole.atc.rawValue)
@@ -312,6 +331,7 @@ struct PostFlightPipelineTests {
             segments: [rogerSeg],
             diarization: DiarizationResult(segments: neighborDiar, processingDuration: 0.01, providerName: "Neighbor", usedFallback: false)
         )
+        try #require(neighborAnnotated.count == 1)
         #expect(neighborAnnotated[0].speaker == SpeakerRole.pilot.rawValue)
         #expect(RadioScoreCalculator().score(segments: neighborAnnotated).pilotSegmentCount == 1)
 
@@ -339,6 +359,12 @@ struct PostFlightPipelineTests {
         let unionMap = mapper.mapSpeakers(diarizationSegments: overlappingDiar, transcriptSegments: [rogerSeg])
         #expect(unionMap[1] == .pilot)
         #expect(unionMap[0] == .unknown)
+        let unionAnnotated = mapper.applySpeakerMapping(
+            segments: [rogerSeg],
+            diarization: DiarizationResult(segments: overlappingDiar, processingDuration: 0.01, providerName: "Union", usedFallback: false)
+        )
+        try #require(unionAnnotated.count == 1)
+        #expect(unionAnnotated[0].speaker == SpeakerRole.pilot.rawValue)
 
         // Disjoint intervals summed for speaker 1 ([0, 1] + [2.5, 4] = 2.5s, max single 1.5s) beat speaker 0 ([1.0, 2.6] = 1.6s)
         let disjointDiar = [
@@ -349,9 +375,15 @@ struct PostFlightPipelineTests {
         let disjointMap = mapper.mapSpeakers(diarizationSegments: disjointDiar, transcriptSegments: [rogerSeg])
         #expect(disjointMap[1] == .pilot)
         #expect(disjointMap[0] == .unknown)
+        let disjointAnnotated = mapper.applySpeakerMapping(
+            segments: [rogerSeg],
+            diarization: DiarizationResult(segments: disjointDiar, processingDuration: 0.01, providerName: "Disjoint", usedFallback: false)
+        )
+        try #require(disjointAnnotated.count == 1)
+        #expect(disjointAnnotated[0].speaker == SpeakerRole.pilot.rawValue)
     }
 
-    @Test func radioScoreCalculatorDimensionsAndNilSemantics() {
+    @Test func radioScoreCalculatorDimensionsAndNilSemantics() throws {
         let flightID = UUID()
         let calc = RadioScoreCalculator()
 
@@ -413,15 +445,15 @@ struct PostFlightPipelineTests {
 
         let partialReadback = TranscriptSegmentRecord(
             flightID: flightID,
-            text: "Heading 270 roger N81234",
+            text: "Left heading 270 roger N81234",
             confidence: 0.95,
             audioStartTime: 15,
             audioEndTime: 18,
             flightPhase: "departure",
             speaker: SpeakerRole.pilot.rawValue
         )
-        let partialAcc = calc.calculateReadbackAccuracy(segments: [atcClearance, partialReadback])
-        #expect(partialAcc != nil && partialAcc! < 50.0)
+        let partialAcc = try #require(calc.calculateReadbackAccuracy(segments: [atcClearance, partialReadback]))
+        #expect(abs(partialAcc - (100.0 / 3.0)) < 0.5)
 
         // Wrong readbacks must NEVER get substring credit
         let wrongRunway = calc.calculateReadbackAccuracy(segments: [
@@ -617,8 +649,7 @@ struct PostFlightPipelineTests {
             segments: fallbackReadbackSegs,
             diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
         )
-        #expect(mappedFallback[0].speaker == SpeakerRole.atc.rawValue)
-        #expect(mappedFallback[1].speaker == SpeakerRole.pilot.rawValue)
+        #expect(mappedFallback.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
         #expect(calc.calculateReadbackAccuracy(segments: mappedFallback) == 100.0)
 
         // Runway-first clearances bind trailing action and reject opposite action readbacks
@@ -1122,16 +1153,17 @@ struct PostFlightPipelineTests {
         ])
         #expect(calc.calculateResponseLatency(segments: threeFastPairs) == 100.0)
 
-        // Out-of-window gaps (> 10s) must be excluded from latency measurement
-        let staleGapPairs = [
-            TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Roger", confidence: 0.9, audioStartTime: 20, audioEndTime: 21, flightPhase: "approach", speaker: "pilot"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Cleared to land runway 27", confidence: 0.9, audioStartTime: 30, audioEndTime: 32, flightPhase: "landing", speaker: "atc"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Roger", confidence: 0.9, audioStartTime: 50, audioEndTime: 51, flightPhase: "landing", speaker: "pilot"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Exit taxiway alpha", confidence: 0.9, audioStartTime: 60, audioEndTime: 62, flightPhase: "taxi", speaker: "atc"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Wilco", confidence: 0.9, audioStartTime: 75, audioEndTime: 76, flightPhase: "taxi", speaker: "pilot"),
-        ]
-        #expect(calc.calculateResponseLatency(segments: staleGapPairs) == nil)
+        // Inclusive 0.0...10.0s latency boundary: 0.0s & 10.0s qualify; -0.1s & 10.05s are excluded
+        func thirdPairGap(_ gap: Double) -> [TranscriptSegmentRecord] {
+            twoPairs + [
+                TranscriptSegmentRecord(flightID: flightID, text: "Turn left taxiway alpha", confidence: 0.9, audioStartTime: 20, audioEndTime: 22, flightPhase: "taxi", speaker: "atc"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Wilco left alpha", confidence: 0.9, audioStartTime: 22.0 + gap, audioEndTime: 23.0 + gap, flightPhase: "taxi", speaker: "pilot"),
+            ]
+        }
+        #expect(calc.calculateResponseLatency(segments: thirdPairGap(10.0)) != nil)
+        #expect(calc.calculateResponseLatency(segments: thirdPairGap(10.05)) == nil)
+        #expect(calc.calculateResponseLatency(segments: thirdPairGap(0.0)) != nil)
+        #expect(calc.calculateResponseLatency(segments: thirdPairGap(-0.1)) == nil)
 
         // Bare 180 heading or FL180 must not satisfy 180 feet altitude readback
         #expect(calc.calculateReadbackAccuracy(segments: [
@@ -1448,10 +1480,62 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, correction, 280 degrees", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
 
+        // R31 regression checks: wrong-value "Maintaining 6000", noun "Request received", and curly-apostrophe prohibition
+        let mixedIncorrectAltMapped = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 6000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 3000", confidence: 0.95, audioStartTime: 10, audioEndTime: 12, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 3000", confidence: 0.95, audioStartTime: 13, audioEndTime: 15, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(mixedIncorrectAltMapped.map(\.speaker) == [
+            SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue,
+            SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue,
+        ])
+        #expect(calc.calculateReadbackAccuracy(segments: mixedIncorrectAltMapped) == 50.0)
+
+        let requestReceivedMapped = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Request received, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Wilco, maintaining 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(requestReceivedMapped.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: requestReceivedMapped) == 100.0)
+
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Don\u{2019}t cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Crossing runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Don\u{2019}t cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Won\u{2019}t cross runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+
         let summary = calc.score(segments: threeFastPairs, ownAircraftTail: "N81234")
         #expect(summary.overallScore != nil && summary.overallScore! > 80.0)
         #expect(summary.pilotSegmentCount == 3)
         #expect(summary.atcSegmentCount == 3)
+
+        // Unequal dimension weighting with nil responseLatency renormalizes weights (0.20 brevity, 0.30 phraseology, 0.35 readback)
+        let mixedSegments = [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Uh well basically maintain 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]
+        let mixedSummary = calc.score(segments: mixedSegments, ownAircraftTail: "N81234")
+        let bScore = try #require(mixedSummary.brevityScore)
+        let pScore = try #require(mixedSummary.phraseologyScore)
+        let rScore = try #require(mixedSummary.readbackAccuracyScore)
+        #expect(mixedSummary.responseLatencyScore == nil)
+        #expect(rScore == 50.0)
+        #expect(bScore < 100.0)
+        let expectedWeightedOverall = (bScore * 0.20 + pScore * 0.30 + rScore * 0.35) / 0.85
+        let mixedOverall = try #require(mixedSummary.overallScore)
+        #expect(mixedOverall < 95.0)
+        #expect(abs(mixedOverall - expectedWeightedOverall) < 0.01)
     }
 
     @Test func noisePreprocessorAndDiarizerGracefulFallback() async throws {
@@ -1602,17 +1686,18 @@ struct PostFlightPipelineTests {
         try await chunker.appendPCMBuffer(makePCMBuffer(sampleCount: 16_000, amplitude: 500))
         _ = try await chunker.finish(at: t0.addingTimeInterval(2))
 
+        // Synthetic coordinates
         try await writer.appendTrackPoint(
-            TrackPointRecord(flightID: flightID, timestamp: t0, latitude: 37.62, longitude: -122.38, altitudeFeet: 100, groundSpeedKnots: 15, verticalSpeedFPM: 0, courseDegrees: 280)
+            TrackPointRecord(flightID: flightID, timestamp: t0, latitude: 10.00, longitude: 20.00, altitudeFeet: 100, groundSpeedKnots: 15, verticalSpeedFPM: 0, courseDegrees: 280)
         )
         try await writer.appendTrackPoint(
-            TrackPointRecord(flightID: flightID, timestamp: t0.addingTimeInterval(2), latitude: 37.63, longitude: -122.39, altitudeFeet: 500, groundSpeedKnots: 75, verticalSpeedFPM: 600, courseDegrees: 280)
+            TrackPointRecord(flightID: flightID, timestamp: t0.addingTimeInterval(2), latitude: 10.01, longitude: 20.01, altitudeFeet: 500, groundSpeedKnots: 75, verticalSpeedFPM: 600, courseDegrees: 280)
         )
         try await writer.appendPhaseMarker(
-            PhaseMarkerRecord(flightID: flightID, phase: FlightPhaseType.takeoff.rawValue, startTimestamp: t0, endTimestamp: t0.addingTimeInterval(1.1), latitude: 37.62, longitude: -122.38)
+            PhaseMarkerRecord(flightID: flightID, phase: FlightPhaseType.takeoff.rawValue, startTimestamp: t0, endTimestamp: t0.addingTimeInterval(1.1), latitude: 10.00, longitude: 20.00)
         )
         try await writer.appendPhaseMarker(
-            PhaseMarkerRecord(flightID: flightID, phase: FlightPhaseType.departure.rawValue, startTimestamp: t0.addingTimeInterval(1.1), endTimestamp: t0.addingTimeInterval(5), latitude: 37.63, longitude: -122.39)
+            PhaseMarkerRecord(flightID: flightID, phase: FlightPhaseType.departure.rawValue, startTimestamp: t0.addingTimeInterval(1.1), endTimestamp: t0.addingTimeInterval(5), latitude: 10.01, longitude: 20.01)
         )
         try await writer.seal(endedAt: t0.addingTimeInterval(2))
 
@@ -1704,6 +1789,23 @@ struct PostFlightPipelineTests {
         #expect(prompt.contains("[PILOT]"))
         #expect(prompt.contains("Radio Technique:"))
 
+        // Replay loads imported flight with stitched audio URL and highlights second pipeline turn on seek
+        let importedStitchedURL = try #require(importRes.stitchedAudioURL)
+        try await MainActor.run {
+            let e2eReplay = ReplayEngine()
+            try e2eReplay.loadFlight(
+                flightID: flightID,
+                recordingDB: db,
+                audioURL: importedStitchedURL,
+                trustedAudioRoot: recordingsDir,
+                flightStartDate: t0
+            )
+            #expect(e2eReplay.activeAudioURL != nil)
+            e2eReplay.seekTo(1.4)
+            #expect(e2eReplay.currentTranscriptIndex == 1)
+            e2eReplay.cleanup()
+        }
+
         // Graceful fallback when diarizer throws .modelNotFound still persists distinguishable text, speaker labels & fallback score to DB
         struct FallbackStubChunkTranscriber: ChunkAudioTranscriber {
             func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
@@ -1755,8 +1857,8 @@ struct PostFlightPipelineTests {
                 phase: FlightPhaseType.cruise.rawValue,
                 startTimestamp: audioOrigin.addingTimeInterval(15.0),
                 endTimestamp: audioOrigin.addingTimeInterval(60.0),
-                latitude: 37.62,
-                longitude: -122.38
+                latitude: 10.0,
+                longitude: 20.0
             )
         )
         try db.replaceTranscriptSegments(forFlight: audioOnlyFlightID, segments: [
@@ -1941,27 +2043,120 @@ struct PostFlightPipelineTests {
         _ = try await chunker.finish()
         try FileManager.default.copyItem(at: dir.appendingPathComponent("chunk-00000000.wav"), to: wavURL)
 
-        // 1) runStreamingAnalysis with slow consumer enforces bounded backpressure and delivers every buffer including final
+        // 1) runStreamingAnalysis holds producer at capacity limit before consumer drains and preserves exact buffer order
         actor StreamState {
             var yieldedCount = 0
             var outstanding = 0
             var maxOutstanding = 0
+            var producerBlockedCount = 0
+            var thirdSendCompleted = false
             var consumedFrameLengths: [Int] = []
             var streamEnded = false
             var finalized = false
             var canceled = false
-            func recordSend(outstandingDelta: Int = 1) {
+            var firstBufferAcked = false
+            private var consumerReleaseCont: CheckedContinuation<Void, Never>?
+            private var consumerReleased = false
+            private var ackWaiter: CheckedContinuation<Bool, Never>?
+            private var blockedWaiter: CheckedContinuation<Bool, Never>?
+            private var finalizedWaiter: CheckedContinuation<Bool, Never>?
+
+            func recordSend() {
                 yieldedCount += 1
-                outstanding += outstandingDelta
+                outstanding += 1
                 maxOutstanding = max(maxOutstanding, outstanding)
+            }
+            func markProducerBlocked() {
+                producerBlockedCount += 1
+                blockedWaiter?.resume(returning: true)
+                blockedWaiter = nil
+            }
+            func waitUntilProducerBlocked(timeout: Duration = .seconds(5)) async -> Bool {
+                if producerBlockedCount > 0 { return true }
+                return await withCheckedContinuation { cont in
+                    if producerBlockedCount > 0 {
+                        cont.resume(returning: true)
+                        return
+                    }
+                    blockedWaiter = cont
+                    Task {
+                        try? await Task.sleep(for: timeout)
+                        await self.timeoutBlockedWaiter()
+                    }
+                }
+            }
+            private func timeoutBlockedWaiter() {
+                blockedWaiter?.resume(returning: false)
+                blockedWaiter = nil
+            }
+            func markThirdSendCompleted() { thirdSendCompleted = true }
+            func waitConsumerGate() async {
+                if consumerReleased { return }
+                await withCheckedContinuation { consumerReleaseCont = $0 }
+            }
+            func releaseConsumer() {
+                consumerReleased = true
+                consumerReleaseCont?.resume()
+                consumerReleaseCont = nil
             }
             func recordConsume(frameLength: Int) {
                 outstanding -= 1
                 consumedFrameLengths.append(frameLength)
             }
+            func ackFirstBuffer() {
+                firstBufferAcked = true
+                ackWaiter?.resume(returning: true)
+                ackWaiter = nil
+            }
+            func waitFirstBufferAcked(timeout: Duration = .seconds(5)) async -> Bool {
+                if firstBufferAcked { return true }
+                return await withCheckedContinuation { cont in
+                    if firstBufferAcked {
+                        cont.resume(returning: true)
+                        return
+                    }
+                    ackWaiter = cont
+                    Task {
+                        try? await Task.sleep(for: timeout)
+                        await self.timeoutAckWaiter()
+                    }
+                }
+            }
+            private func timeoutAckWaiter() {
+                ackWaiter?.resume(returning: false)
+                ackWaiter = nil
+            }
             func markEnded() { streamEnded = true }
-            func markFinalized() { finalized = true }
+            func markFinalized() {
+                finalized = true
+                finalizedWaiter?.resume(returning: true)
+                finalizedWaiter = nil
+            }
+            func waitFinalized(timeout: Duration = .seconds(5)) async -> Bool {
+                if finalized { return true }
+                return await withCheckedContinuation { cont in
+                    if finalized {
+                        cont.resume(returning: true)
+                        return
+                    }
+                    finalizedWaiter = cont
+                    Task {
+                        try? await Task.sleep(for: timeout)
+                        await self.timeoutFinalizedWaiter()
+                    }
+                }
+            }
+            private func timeoutFinalizedWaiter() {
+                finalizedWaiter?.resume(returning: false)
+                finalizedWaiter = nil
+            }
             func markCanceled() { canceled = true }
+            func abortWaiters() {
+                releaseConsumer()
+                timeoutBlockedWaiter()
+                timeoutAckWaiter()
+                timeoutFinalizedWaiter()
+            }
         }
         let normalState = StreamState()
         let buffers: [AVAudioPCMBuffer] = (1...12).map { idx in
@@ -1969,17 +2164,25 @@ struct PostFlightPipelineTests {
         }
         let normalSegs = try await AppleOnDeviceChunkTranscriber.runStreamingAnalysis(
             maxBufferedChunks: 2,
+            onProducerBlocked: { Task { await normalState.markProducerBlocked() } },
             feed: { channel in
-                for buf in buffers {
-                    await normalState.recordSend()
+                for (idx, buf) in buffers.enumerated() {
                     let accepted = await channel.send(AnalyzerInput(buffer: buf))
                     #expect(accepted == true)
+                    await normalState.recordSend()
+                    if idx == 2 {
+                        await normalState.markThirdSendCompleted()
+                    }
                 }
             },
             analyze: { channel in
+                // Hold consumer until both buffer slots are full AND 3rd send blocks, verifying backpressure before draining
+                let blockedBeforeConsume = await normalState.waitUntilProducerBlocked()
+                #expect(blockedBeforeConsume == true)
+                #expect(await normalState.thirdSendCompleted == false)
+                await normalState.releaseConsumer()
                 for await item in channel {
                     await normalState.recordConsume(frameLength: Int(item.buffer.frameLength))
-                    try? await Task.sleep(nanoseconds: 5_000_000)
                 }
                 await normalState.markEnded()
             },
@@ -1990,20 +2193,20 @@ struct PostFlightPipelineTests {
                 await normalState.markCanceled()
             },
             collect: {
-                while !(await normalState.finalized) {
-                    try await Task.sleep(nanoseconds: 1_000_000)
-                }
+                let didFinalize = await normalState.waitFinalized()
+                #expect(didFinalize == true)
                 return [RawChunkTranscriptSegment(text: "Finalized turn", confidence: 0.9, startOffset: 0.0, endOffset: 0.8)]
             }
         )
         #expect(normalSegs.count == 1)
-        #expect(await normalState.maxOutstanding <= 4)
+        #expect(await normalState.thirdSendCompleted == true)
+        #expect(await normalState.producerBlockedCount >= 1)
         #expect(await normalState.consumedFrameLengths == (1...12).map { 100 + $0 })
         #expect(await normalState.streamEnded == true)
         #expect(await normalState.finalized == true)
         #expect(await normalState.canceled == false)
 
-        // 2) Feeder read error after 1 yielded buffer aborts bounded channel, cancels analyzer, propagates error,
+        // 2) Feeder read error after analyzer acknowledges accepted buffer 1 aborts bounded channel, cancels analyzer, propagates error,
         //    and leaves seeded prior DB transcript + score untouched
         let flightID = UUID()
         let t0 = Date(timeIntervalSince1970: 1_762_002_000)
@@ -2040,12 +2243,21 @@ struct PostFlightPipelineTests {
                 try await AppleOnDeviceChunkTranscriber.runStreamingAnalysis(
                     maxBufferedChunks: 2,
                     feed: { channel in
-                        _ = await channel.send(AnalyzerInput(buffer: sampleBuffer))
-                        await state.recordSend()
+                        let accepted = await channel.send(AnalyzerInput(buffer: sampleBuffer))
+                        #expect(accepted == true)
+                        if accepted {
+                            await state.recordSend()
+                        }
+                        let acked = await state.waitFirstBufferAcked()
+                        #expect(acked == true)
                         throw AudioBatchTranscriptionError.audioConversionFailed("simulated conversion error after partial buffer")
                     },
                     analyze: { channel in
-                        for await _ in channel {}
+                        var iter = channel.makeAsyncIterator()
+                        if await iter.next() != nil {
+                            await state.ackFirstBuffer()
+                        }
+                        while await iter.next() != nil {}
                         await state.markEnded()
                     },
                     finalize: {
@@ -2055,7 +2267,8 @@ struct PostFlightPipelineTests {
                         await state.markCanceled()
                     },
                     collect: {
-                        while !Task.isCancelled {
+                        let deadline = ContinuousClock.now + .seconds(5)
+                        while !Task.isCancelled && ContinuousClock.now < deadline {
                             try await Task.sleep(nanoseconds: 5_000_000)
                         }
                         return []
@@ -2075,7 +2288,9 @@ struct PostFlightPipelineTests {
                 commitCriticalSection: Self.allowCommit
             )
         }
+        await failState.abortWaiters()
         #expect(await failState.yieldedCount == 1)
+        #expect(await failState.firstBufferAcked == true)
         #expect(await failState.streamEnded == true)
         #expect(await failState.canceled == true)
         #expect(await failState.finalized == false)
@@ -2377,8 +2592,12 @@ struct PostFlightPipelineTests {
             }
             task.cancel()
             await gate.release()
+            guard let cancelResult = await awaitThrowingTaskBounded(task, timeout: .seconds(5)) else {
+                Issue.record("SuspendGate worker did not finish within 5s after release (throwOnRelease=\(throwOnRelease))")
+                return
+            }
             do {
-                _ = try await task.value
+                _ = try cancelResult.get()
                 Issue.record("Expected CancellationError for throwOnRelease=\(throwOnRelease)")
             } catch is CancellationError {
                 // Expected
@@ -2529,21 +2748,23 @@ struct PostFlightPipelineTests {
 
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: writer.bundleURL.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: writer.bundleURL.path) }
-        do {
-            _ = try await PostFlightPipeline.runForFlight(
-                flightID: flightID,
-                startedAt: t0,
-                fallbackAudioURL: staleWAV,
-                recordingDB: db,
-                bundlesDirectory: bundleRoot,
-                chunkTranscriber: countedTranscriber,
-                commitCriticalSection: Self.allowCommit
-            )
-            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on unreadable bundle directory")
-        } catch let error as PostFlightPipelineError {
-            guard case .bundleVerificationFailed = error else {
-                Issue.record("Unexpected PostFlightPipelineError: \(error)")
-                return
+        if Darwin.access(writer.bundleURL.path, R_OK) != 0 {
+            do {
+                _ = try await PostFlightPipeline.runForFlight(
+                    flightID: flightID,
+                    startedAt: t0,
+                    fallbackAudioURL: staleWAV,
+                    recordingDB: db,
+                    bundlesDirectory: bundleRoot,
+                    chunkTranscriber: countedTranscriber,
+                    commitCriticalSection: Self.allowCommit
+                )
+                Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on unreadable bundle directory")
+            } catch let error as PostFlightPipelineError {
+                guard case .bundleVerificationFailed = error else {
+                    Issue.record("Unexpected PostFlightPipelineError: \(error)")
+                    return
+                }
             }
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: writer.bundleURL.path)
@@ -2552,6 +2773,28 @@ struct PostFlightPipelineTests {
             break
         default:
             Issue.record("Expected .found again after restoring 0o755 permissions on valid sealed bundle")
+        }
+
+        // Deterministic permission-denied lookup failure regardless of runner UID privileges
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: flightID,
+                startedAt: t0,
+                fallbackAudioURL: staleWAV,
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                bundleReader: { _ in
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXErrorCode.EACCES.rawValue))
+                },
+                chunkTranscriber: countedTranscriber,
+                commitCriticalSection: Self.allowCommit
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on injected EACCES bundle read")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError on injected EACCES: \(error)")
+                return
+            }
         }
         #expect(await countedTranscriber.counter.count == 0)
         #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
@@ -2562,21 +2805,23 @@ struct PostFlightPipelineTests {
         try FileManager.default.createDirectory(at: lockedBundles, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedParent.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedParent.path) }
-        do {
-            _ = try await PostFlightPipeline.runForFlight(
-                flightID: flightID,
-                startedAt: t0,
-                fallbackAudioURL: staleWAV,
-                recordingDB: db,
-                bundlesDirectory: lockedBundles,
-                chunkTranscriber: countedTranscriber,
-                commitCriticalSection: Self.allowCommit
-            )
-            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on unreadable bundlesDirectory parent")
-        } catch let error as PostFlightPipelineError {
-            guard case .bundleVerificationFailed = error else {
-                Issue.record("Unexpected PostFlightPipelineError: \(error)")
-                return
+        if Darwin.access(lockedParent.path, R_OK | X_OK) != 0 {
+            do {
+                _ = try await PostFlightPipeline.runForFlight(
+                    flightID: flightID,
+                    startedAt: t0,
+                    fallbackAudioURL: staleWAV,
+                    recordingDB: db,
+                    bundlesDirectory: lockedBundles,
+                    chunkTranscriber: countedTranscriber,
+                    commitCriticalSection: Self.allowCommit
+                )
+                Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on unreadable bundlesDirectory parent")
+            } catch let error as PostFlightPipelineError {
+                guard case .bundleVerificationFailed = error else {
+                    Issue.record("Unexpected PostFlightPipelineError: \(error)")
+                    return
+                }
             }
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedParent.path)
@@ -2612,8 +2857,9 @@ struct PostFlightPipelineTests {
                 phase: FlightPhaseType.cruise.rawValue,
                 startTimestamp: t0,
                 endTimestamp: t0.addingTimeInterval(10),
-                latitude: 37.62,
-                longitude: -122.38
+                // Synthetic coordinates
+                latitude: 10.0,
+                longitude: 20.0
             )
         )
         let metadata = FlightMetadata(
@@ -2682,7 +2928,12 @@ struct PostFlightPipelineTests {
 
     @Test func blockedProducerShutdownEarlyConsumerExitDirectCancelAndSnapshotConsistency() async throws {
         let dir = try makeTempDir("concurrency-r4")
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let shouldRemoveFixture = MutexBox(true)
+        defer {
+            if shouldRemoveFixture.withLock({ $0 }) {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
 
         let db = try makeTestDatabase(in: dir)
         let wavURL = dir.appendingPathComponent("audio.wav")
@@ -2699,8 +2950,8 @@ struct PostFlightPipelineTests {
                 phase: FlightPhaseType.cruise.rawValue,
                 startTimestamp: t0,
                 endTimestamp: t0.addingTimeInterval(10),
-                latitude: 37.62,
-                longitude: -122.38
+                latitude: 10.0,
+                longitude: 20.0
             )
         )
         let seedSeg = TranscriptSegmentRecord(
@@ -2769,7 +3020,7 @@ struct PostFlightPipelineTests {
             let lock = NSLock()
             var finished = false
         }
-        /// Unstructured watchdog retaining the worker handle so timeouts cancel and drain the operation before returning.
+        /// Unstructured watchdog claiming `state.finished` before cancelling the timer and confirming worker drain on timeout.
         @Sendable func runWithWatchdog<T: Sendable>(
             seconds: Double = 2.0,
             onTimeout: (@Sendable () async -> Void)? = nil,
@@ -2782,7 +3033,12 @@ struct PostFlightPipelineTests {
             }
             return try await withCheckedThrowingContinuation { cont in
                 let tTask = Task<Void, Never> {
-                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
                     let shouldResume = state.lock.withLock { () -> Bool in
                         if state.finished { return false }
                         state.finished = true
@@ -2793,19 +3049,23 @@ struct PostFlightPipelineTests {
                         if let onTimeout {
                             await onTimeout()
                         }
-                        _ = await awaitThrowingTaskBounded(opTask, timeout: .seconds(2))
+                        let drained = await awaitThrowingTaskBounded(opTask, timeout: .seconds(2)) != nil
+                        if !drained {
+                            shouldRemoveFixture.withLock { $0 = false }
+                            Issue.record("runWithWatchdog worker did not drain within 2s after timeout cancellation")
+                        }
                         cont.resume(throwing: TimeoutError.timedOut)
                     }
                 }
                 timerBox.withLock { $0 = tTask }
                 Task<Void, Never> {
                     let result = await opTask.result
-                    timerBox.withLock { $0 }?.cancel()
                     let shouldResume = state.lock.withLock { () -> Bool in
                         if state.finished { return false }
                         state.finished = true
                         return true
                     }
+                    timerBox.withLock { $0 }?.cancel()
                     if shouldResume {
                         cont.resume(with: result)
                     }
@@ -3083,8 +3343,12 @@ struct PostFlightPipelineTests {
         }
         audioCancelTask.cancel()
         await audioGate.release()
+        guard let audioCancelResult = await awaitThrowingTaskBounded(audioCancelTask, timeout: .seconds(5)) else {
+            Issue.record("audioCancelTask did not finish within 5s after audioGate release")
+            return
+        }
         await #expect(throws: CancellationError.self) {
-            _ = try await audioCancelTask.value
+            _ = try audioCancelResult.get()
         }
         #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Original clearance preserved"])
         #expect(try db.radioScore(forFlight: flightID)?.overallScore == 93.0)
@@ -3139,8 +3403,12 @@ struct PostFlightPipelineTests {
         }
         bundleCancelTask.cancel()
         await bundleGate.release()
+        guard let bundleCancelResult = await awaitThrowingTaskBounded(bundleCancelTask, timeout: .seconds(5)) else {
+            Issue.record("bundleCancelTask did not finish within 5s after bundleGate release")
+            return
+        }
         await #expect(throws: CancellationError.self) {
-            _ = try await bundleCancelTask.value
+            _ = try bundleCancelResult.get()
         }
         #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Original clearance preserved"])
         #expect(try db.radioScore(forFlight: flightID)?.overallScore == 93.0)
@@ -3279,7 +3547,7 @@ struct PostFlightPipelineTests {
                     INSERT INTO transcript_segments (id, flightID, timestamp, text, confidence, audioStartTime, audioEndTime, flightPhase)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                arguments: [segID, flightID, t0.timeIntervalSinceReferenceDate, "Pre-upgrade radio call", 0.91, 1.0, 3.0, "cruise"]
+                arguments: [segID, flightID, t0, "Pre-upgrade radio call", 0.91, 1.0, 3.0, "cruise"]
             )
         }
 
@@ -3289,6 +3557,11 @@ struct PostFlightPipelineTests {
         try #require(migratedSegs.count == 1)
         #expect(migratedSegs[0].id == segID)
         #expect(migratedSegs[0].text == "Pre-upgrade radio call")
+        #expect(abs(migratedSegs[0].timestamp.timeIntervalSince(t0)) < 0.001)
+        #expect(abs(migratedSegs[0].confidence - 0.91) < 0.001)
+        #expect(migratedSegs[0].audioStartTime == 1.0)
+        #expect(migratedSegs[0].audioEndTime == 3.0)
+        #expect(migratedSegs[0].flightPhase == "cruise")
         #expect(migratedSegs[0].speaker == nil)
         #expect(try upgradedDB.radioScores(forFlight: flightID).isEmpty)
 
@@ -3394,8 +3667,43 @@ struct PostFlightPipelineTests {
             chunkTranscriber: DynamicRecordingTranscriber(text: "Roger pipeline speech N81234"),
             commitCriticalSection: Self.allowCommit
         )
+        #expect(pipelineRes.persistedSegmentCount == 2) // 1 speech + 1 retained interruption marker
         #expect(pipelineRes.radioScore.totalSegmentCount == 1) // interruption excluded from score
         #expect(pipelineRes.radioScoreRecord.segmentCount == 1)
+
+        // When 0 speech segments are returned alongside 1 preserved interruption marker, persistedSegmentCount == 1 keeps Replay openable
+        let markerOnlyFlight = UUID()
+        try db.insertTranscript(TranscriptSegmentRecord(
+            flightID: markerOnlyFlight,
+            timestamp: t0,
+            text: "[INTERRUPTION: audioSession]",
+            confidence: 1.0,
+            audioStartTime: 0.0,
+            audioEndTime: 0.0,
+            flightPhase: "cruise"
+        ))
+        struct EmptySpeechTranscriber: ChunkAudioTranscriber {
+            func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] { [] }
+        }
+        let markerOnlyRes = try await PostFlightPipeline.runOnAudioFile(
+            flightID: markerOnlyFlight,
+            audioURL: wavURL,
+            trustedAudioRoot: dir,
+            startedAt: t0,
+            recordingDB: db,
+            chunkTranscriber: EmptySpeechTranscriber(),
+            commitCriticalSection: Self.allowCommit
+        )
+        #expect(markerOnlyRes.segments.isEmpty)
+        #expect(markerOnlyRes.persistedSegmentCount == 1)
+        await MainActor.run {
+            let rec = SchemaV1.FlightRecord()
+            rec.id = markerOnlyFlight
+            rec.trackPointCount = 0
+            rec.audioFileURL = nil
+            rec.transcriptSegmentCount = markerOnlyRes.persistedSegmentCount
+            #expect(FlightDetailView.canOpenReplay(for: rec, recordingStatus: .idle, isQuarantined: false) == true)
+        }
         let afterPipelineSegs = try db.transcriptSegments(forFlight: flightA)
         try #require(afterPipelineSegs.count == 2)
         let keptAfterPipeline = try #require(afterPipelineSegs.first { $0.id == interruptionID })
@@ -4727,13 +5035,14 @@ struct PostFlightPipelineTests {
             #expect(FlightDetailView.canOpenReplay(for: emptyRecord, recordingStatus: .idle, isQuarantined: false) == false)
         }
 
+        // Synthetic coordinates across 3g-3 fixtures
         let longTailFlightID = UUID()
         let ltBase = Date(timeIntervalSince1970: 1_760_660_000)
         try db.insertTrackPoint(TrackPointRecord(
             flightID: longTailFlightID,
             timestamp: ltBase,
-            latitude: 37.5,
-            longitude: -122.2,
+            latitude: 10.5,
+            longitude: 20.2,
             altitudeFeet: 3500.0,
             groundSpeedKnots: 115.0,
             verticalSpeedFPM: 0.0,
@@ -4742,8 +5051,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: longTailFlightID,
             timestamp: ltBase.addingTimeInterval(60.0),
-            latitude: 37.55,
-            longitude: -122.25,
+            latitude: 10.55,
+            longitude: 20.25,
             altitudeFeet: 3600.0,
             groundSpeedKnots: 115.0,
             verticalSpeedFPM: 0.0,
@@ -4770,8 +5079,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: shortTrackAudioFlightID,
             timestamp: ltBase,
-            latitude: 37.5,
-            longitude: -122.2,
+            latitude: 10.5,
+            longitude: 20.2,
             altitudeFeet: 3500.0,
             groundSpeedKnots: 115.0,
             verticalSpeedFPM: 0.0,
@@ -4780,8 +5089,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: shortTrackAudioFlightID,
             timestamp: ltBase.addingTimeInterval(0.5),
-            latitude: 37.51,
-            longitude: -122.21,
+            latitude: 10.51,
+            longitude: 20.21,
             altitudeFeet: 3510.0,
             groundSpeedKnots: 115.0,
             verticalSpeedFPM: 0.0,
@@ -4815,8 +5124,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: lateGPSFlightID,
             timestamp: ltBase.addingTimeInterval(30.0),
-            latitude: 37.0,
-            longitude: -122.0,
+            latitude: 10.0,
+            longitude: 20.0,
             altitudeFeet: 3000.0,
             groundSpeedKnots: 110.0,
             verticalSpeedFPM: 0.0,
@@ -4825,8 +5134,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: lateGPSFlightID,
             timestamp: ltBase.addingTimeInterval(120.0),
-            latitude: 37.9,
-            longitude: -122.9,
+            latitude: 10.9,
+            longitude: 20.9,
             altitudeFeet: 3900.0,
             groundSpeedKnots: 110.0,
             verticalSpeedFPM: 0.0,
@@ -4841,8 +5150,8 @@ struct PostFlightPipelineTests {
                 flightStartDate: ltBase
             )
             #expect(abs(lateGPSEngine.totalDuration - 120.0) < 0.01)
-            #expect(abs(lateGPSEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 37.0) < 0.001)
-            #expect(abs(lateGPSEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 37.45) < 0.001)
+            #expect(abs(lateGPSEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 10.0) < 0.001)
+            #expect(abs(lateGPSEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 10.45) < 0.001)
             lateGPSEngine.cleanup()
         }
 
@@ -4851,8 +5160,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: gpsOnlyLateID,
             timestamp: ltBase.addingTimeInterval(30.0),
-            latitude: 37.0,
-            longitude: -122.0,
+            latitude: 10.0,
+            longitude: 20.0,
             altitudeFeet: 3000.0,
             groundSpeedKnots: 110.0,
             verticalSpeedFPM: 0.0,
@@ -4861,8 +5170,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: gpsOnlyLateID,
             timestamp: ltBase.addingTimeInterval(120.0),
-            latitude: 37.9,
-            longitude: -122.9,
+            latitude: 10.9,
+            longitude: 20.9,
             altitudeFeet: 3900.0,
             groundSpeedKnots: 110.0,
             verticalSpeedFPM: 0.0,
@@ -4877,8 +5186,8 @@ struct PostFlightPipelineTests {
                 flightStartDate: ltBase
             )
             #expect(abs(gpsOnlyEngine.totalDuration - 120.0) < 0.01)
-            #expect(abs(gpsOnlyEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 37.0) < 0.001)
-            #expect(abs(gpsOnlyEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 37.45) < 0.001)
+            #expect(abs(gpsOnlyEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 10.0) < 0.001)
+            #expect(abs(gpsOnlyEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 10.45) < 0.001)
             gpsOnlyEngine.cleanup()
         }
 
@@ -4899,8 +5208,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: delayedAudioFlightID,
             timestamp: ltBase,
-            latitude: 37.0,
-            longitude: -122.0,
+            latitude: 10.0,
+            longitude: 20.0,
             altitudeFeet: 3000.0,
             groundSpeedKnots: 100.0,
             verticalSpeedFPM: 0.0,
@@ -4909,8 +5218,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: delayedAudioFlightID,
             timestamp: ltBase.addingTimeInterval(5.0),
-            latitude: 37.05,
-            longitude: -122.05,
+            latitude: 10.05,
+            longitude: 20.05,
             altitudeFeet: 3050.0,
             groundSpeedKnots: 100.0,
             verticalSpeedFPM: 0.0,
@@ -4955,8 +5264,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: emptyTranscriptDelayedID,
             timestamp: ltBase,
-            latitude: 37.0,
-            longitude: -122.0,
+            latitude: 10.0,
+            longitude: 20.0,
             altitudeFeet: 3000.0,
             groundSpeedKnots: 100.0,
             verticalSpeedFPM: 0.0,
@@ -4965,8 +5274,8 @@ struct PostFlightPipelineTests {
         try db.insertTrackPoint(TrackPointRecord(
             flightID: emptyTranscriptDelayedID,
             timestamp: ltBase.addingTimeInterval(5.0),
-            latitude: 37.05,
-            longitude: -122.05,
+            latitude: 10.05,
+            longitude: 20.05,
             altitudeFeet: 3050.0,
             groundSpeedKnots: 100.0,
             verticalSpeedFPM: 0.0,
@@ -5216,8 +5525,13 @@ struct PostFlightPipelineTests {
             _ = await awaitThrowingTaskBounded(appendTask)
             throw error
         }
+        guard let appendTaskResult = await awaitThrowingTaskBounded(appendTask, timeout: .seconds(5)) else {
+            appendTask.cancel()
+            Issue.record("Case 2 appendTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await appendTask.value
+            _ = try appendTaskResult.get()
             Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision when speech appended mid-analysis")
         } catch let error as RecordingDatabase.RecordingDatabaseError {
             guard case .staleTranscriptRevision = error else {
@@ -5275,8 +5589,13 @@ struct PostFlightPipelineTests {
         appState.quarantineFlight(flightID, reason: "Simulated mid-run quarantine")
         await quarantineGate.release()
 
+        guard let quarantineTaskResult = await awaitThrowingTaskBounded(quarantineTask, timeout: .seconds(5)) else {
+            quarantineTask.cancel()
+            Issue.record("Case 3 quarantineTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await quarantineTask.value
+            _ = try quarantineTaskResult.get()
             Issue.record("Expected FlightImportError.flightQuarantined when quarantine begins mid-analysis")
         } catch let error as FlightImportError {
             guard case .flightQuarantined(let qID) = error, qID == flightID else {
@@ -5331,8 +5650,13 @@ struct PostFlightPipelineTests {
             _ = await awaitThrowingTaskBounded(txBundleTask)
             throw error
         }
+        guard let txBundleTaskResult = await awaitThrowingTaskBounded(txBundleTask, timeout: .seconds(5)) else {
+            txBundleTask.cancel()
+            Issue.record("Case 4a txBundleTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await txBundleTask.value
+            _ = try txBundleTaskResult.get()
             Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision for direct transcribeBundle race")
         } catch let error as RecordingDatabase.RecordingDatabaseError {
             guard case .staleTranscriptRevision = error else {
@@ -5379,8 +5703,13 @@ struct PostFlightPipelineTests {
             _ = await awaitThrowingTaskBounded(txAudioTask)
             throw error
         }
+        guard let txAudioTaskResult = await awaitThrowingTaskBounded(txAudioTask, timeout: .seconds(5)) else {
+            txAudioTask.cancel()
+            Issue.record("Case 4b txAudioTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await txAudioTask.value
+            _ = try txAudioTaskResult.get()
             Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision for direct transcribeAudioFile race")
         } catch let error as RecordingDatabase.RecordingDatabaseError {
             guard case .staleTranscriptRevision = error else {
@@ -5440,8 +5769,13 @@ struct PostFlightPipelineTests {
             _ = await awaitThrowingTaskBounded(deleteTask)
             throw error
         }
+        guard let deleteTaskResult = await awaitThrowingTaskBounded(deleteTask, timeout: .seconds(5)) else {
+            deleteTask.cancel()
+            Issue.record("Case 5 deleteTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await deleteTask.value
+            _ = try deleteTaskResult.get()
             Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision after deleteFlightData")
         } catch let error as RecordingDatabase.RecordingDatabaseError {
             guard case .staleTranscriptRevision = error else {
@@ -5479,8 +5813,13 @@ struct PostFlightPipelineTests {
         }
         cancelCommitTask.cancel()
         commitGateBox.releaseSemaphore.signal()
+        guard let cancelCommitTaskResult = await awaitThrowingTaskBounded(cancelCommitTask, timeout: .seconds(5)) else {
+            cancelCommitTask.cancel()
+            Issue.record("Case 6 cancelCommitTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await cancelCommitTask.value
+            _ = try cancelCommitTaskResult.get()
             Issue.record("Expected CancellationError when cancelled while waiting on commitCriticalSection")
         } catch is CancellationError {
             // Expected
@@ -5827,7 +6166,7 @@ struct PostFlightPipelineTests {
         }
         #expect(try Data(contentsOf: stitchDest) == sentinelData)
 
-        // Oversize non-WAV sparse file (128,000,000 bytes, no RIFF header) proves fstat byte-count check rejects BEFORE reading header/payload
+        // Oversize non-WAV sparse file (128,000,000 bytes, no RIFF header) verifies fstat byte-count error precedence over WAV header validation without allocating 128 MB on disk
         let sparseSize: off_t = 128_000_000
         let expectedChunk1Bytes = try #require(sealedBundle.chunks[1].receipt?.bytes)
         let sparseOversizeFD = sealedBundle.chunks[1].fileURL.path.withCString { cPath in
@@ -5893,7 +6232,12 @@ struct PostFlightPipelineTests {
             await immediateCleanupGate.markWorkerFinished()
         }
         let enteredImmediateGate = await immediateCleanupGate.waitUntilEntered()
-        try #require(enteredImmediateGate)
+        if !enteredImmediateGate {
+            await immediateCleanupGate.release()
+            _ = await immediateCleanupBox.waitForWorkerCleanup(timeout: .seconds(2))
+            Issue.record("immediateCleanupGate did not enter within 5s")
+            return
+        }
         let immediateTimedOut = await immediateCleanupBox.waitForWorkerCleanup(timeout: .zero)
         #expect(immediateTimedOut == false)
         #expect(!immediateCleanupBox.isWorkerDone)
@@ -5918,11 +6262,12 @@ struct PostFlightPipelineTests {
             }
             return true
         }
+        await delayedReaderGate.release()
         guard case .timedOut = timeoutTestOutcome else {
+            _ = await timeoutBox.waitForWorkerCleanup(timeout: .seconds(2))
             Issue.record("Expected .timedOut for synchronized delayed FIFO reader self-test")
             return
         }
-        await delayedReaderGate.release()
         let delayedCleaned = await timeoutBox.waitForWorkerCleanup(timeout: .seconds(2))
         #expect(delayedCleaned == true)
         #expect(timeoutBox.isWorkerDone)
@@ -5947,11 +6292,34 @@ struct PostFlightPipelineTests {
             return true
         }
         guard case .timedOut = exhaustedOutcome else {
+            await exhaustedGate.release()
+            DispatchQueue.global().async {
+                let deadline = Date().addingTimeInterval(5)
+                while !exhaustedBox.isWorkerDone && Date() < deadline {
+                    let wfd = exhaustedFIFOPath.withCString { Darwin.open($0, O_WRONLY | O_NONBLOCK) }
+                    if wfd >= 0 { _ = Darwin.close(wfd) }
+                    usleep(5_000)
+                }
+            }
+            _ = await exhaustedBox.waitForWorkerCleanup(timeout: .seconds(5))
             Issue.record("Expected .timedOut for retry-exhaustion self-test")
             return
         }
         let unblockLoopFinished = await exhaustedBox.waitForUnblockLoopFinished(timeout: .seconds(2))
-        try #require(unblockLoopFinished)
+        if !unblockLoopFinished {
+            await exhaustedGate.release()
+            DispatchQueue.global().async {
+                let deadline = Date().addingTimeInterval(5)
+                while !exhaustedBox.isWorkerDone && Date() < deadline {
+                    let wfd = exhaustedFIFOPath.withCString { Darwin.open($0, O_WRONLY | O_NONBLOCK) }
+                    if wfd >= 0 { _ = Darwin.close(wfd) }
+                    usleep(5_000)
+                }
+            }
+            _ = await exhaustedBox.waitForWorkerCleanup(timeout: .seconds(5))
+            Issue.record("unblock loop did not finish within 2s")
+            return
+        }
         let unblockStats = exhaustedBox.unblockStats
         #expect(unblockStats.attempts == 2)
         #expect(unblockStats.exhausted == true)
@@ -5960,17 +6328,16 @@ struct PostFlightPipelineTests {
         #expect(!exhaustedBox.isWorkerDone)
         await exhaustedGate.release()
         DispatchQueue.global().async {
-            for _ in 0..<100 {
-                if exhaustedBox.isWorkerDone { break }
+            let deadline = Date().addingTimeInterval(5)
+            while !exhaustedBox.isWorkerDone && Date() < deadline {
                 let wfd = exhaustedFIFOPath.withCString { Darwin.open($0, O_WRONLY | O_NONBLOCK) }
                 if wfd >= 0 {
                     _ = Darwin.close(wfd)
-                    break
                 }
-                usleep(10_000)
+                usleep(5_000)
             }
         }
-        let exhaustedFinalClean = await exhaustedBox.waitForWorkerCleanup(timeout: .seconds(2))
+        let exhaustedFinalClean = await exhaustedBox.waitForWorkerCleanup(timeout: .seconds(5))
         #expect(exhaustedFinalClean == true)
         #expect(exhaustedBox.isWorkerDone)
 
@@ -5988,7 +6355,7 @@ struct PostFlightPipelineTests {
 
         let fifoDiscoveryTranscriber = CallCounterTranscriber(text: "Must never transcribe on FIFO manifest failure")
         let fallbackAudioURL = sealedBundle.chunks[0].fileURL
-        let (discoveryOutcome, _) = await runWithIndependentFIFOWatchdog(
+        let (discoveryOutcome, discoveryBox) = await runWithIndependentFIFOWatchdog(
             fifoPath: fifoManifestPath,
             timeout: .seconds(5)
         ) {
@@ -6002,6 +6369,10 @@ struct PostFlightPipelineTests {
                 commitCriticalSection: Self.allowCommit
             )
         }
+        let discoveryCleaned = await discoveryBox.waitForWorkerCleanup(timeout: .seconds(2))
+        let discoveryLoopDone = await discoveryBox.waitForUnblockLoopFinished(timeout: .seconds(2))
+        #expect(discoveryCleaned == true)
+        #expect(discoveryLoopDone == true)
         switch discoveryOutcome {
         case .timedOut:
             Issue.record("FIFO manifest discovery blocked past 5-second watchdog deadline")
@@ -6058,7 +6429,7 @@ struct PostFlightPipelineTests {
         let fifoChunkRevBefore = try db.transcriptRevision(forFlight: fifoChunkFlightID)
 
         let fifoChunkTranscriber = CallCounterTranscriber(text: "Must never transcribe on FIFO chunk failure")
-        let (chunkDiscoveryOutcome, _) = await runWithIndependentFIFOWatchdog(
+        let (chunkDiscoveryOutcome, chunkDiscoveryBox) = await runWithIndependentFIFOWatchdog(
             fifoPath: fifoChunkPath,
             timeout: .seconds(5)
         ) {
@@ -6072,6 +6443,10 @@ struct PostFlightPipelineTests {
                 commitCriticalSection: Self.allowCommit
             )
         }
+        let chunkDiscoveryCleaned = await chunkDiscoveryBox.waitForWorkerCleanup(timeout: .seconds(2))
+        let chunkDiscoveryLoopDone = await chunkDiscoveryBox.waitForUnblockLoopFinished(timeout: .seconds(2))
+        #expect(chunkDiscoveryCleaned == true)
+        #expect(chunkDiscoveryLoopDone == true)
         switch chunkDiscoveryOutcome {
         case .timedOut:
             Issue.record("FIFO chunk bundle read blocked past 5-second watchdog deadline")
@@ -6235,12 +6610,13 @@ struct PostFlightPipelineTests {
             }
         }
 
+        let refChunk1 = sealedBundle.chunks[1]
         let halfLimitFileBytes = (expectedMaxPCMBytes / 2) + 44 + 100
         let oversizedReceiptA = ChunkReceiptV1(bytes: halfLimitFileBytes, frames: 1, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil)
-        let oversizedReceiptB = ChunkReceiptV1(bytes: halfLimitFileBytes, frames: 1, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:01Z", endedUTC: "2026-12-07T00:00:02Z", salvaged: nil)
+        let oversizedReceiptB = ChunkReceiptV1(bytes: halfLimitFileBytes, frames: 1, sha256: refChunk1.sha256, startedUTC: "2026-12-07T00:00:01Z", endedUTC: "2026-12-07T00:00:02Z", salvaged: nil)
         let oversizedChunks = [
-            VerifiedChunkInfo(fileName: "chunk-00000000.wav", fileURL: sealedBundle.chunks[0].fileURL, receipt: oversizedReceiptA, frames: 1, bytes: halfLimitFileBytes, sha256: refChunk0.sha256, receiptVerified: true),
-            VerifiedChunkInfo(fileName: "chunk-00000001.wav", fileURL: sealedBundle.chunks[0].fileURL, receipt: oversizedReceiptB, frames: 1, bytes: halfLimitFileBytes, sha256: refChunk0.sha256, receiptVerified: true),
+            VerifiedChunkInfo(fileName: refChunk0.fileName, fileURL: refChunk0.fileURL, receipt: oversizedReceiptA, frames: 1, bytes: halfLimitFileBytes, sha256: refChunk0.sha256, receiptVerified: true),
+            VerifiedChunkInfo(fileName: refChunk1.fileName, fileURL: refChunk1.fileURL, receipt: oversizedReceiptB, frames: 1, bytes: halfLimitFileBytes, sha256: refChunk1.sha256, receiptVerified: true),
         ]
         do {
             _ = try FlightBundleReader.stitchVerifiedChunks(
@@ -6251,10 +6627,11 @@ struct PostFlightPipelineTests {
             )
             Issue.record("Expected FlightBundleError.invalidWAVHeader when combined chunks exceed 4 GiB RIFF limit")
         } catch let error as FlightBundleError {
-            guard case .invalidWAVHeader = error else {
+            guard case .invalidWAVHeader(let detail) = error else {
                 Issue.record("Unexpected error stitching oversized RIFF chunks: \(error)")
                 return
             }
+            #expect(detail.localizedCaseInsensitiveContains("maximum RIFF WAV PCM byte limit"))
         }
         #expect(try Data(contentsOf: stitchDest) == sentinelData)
 
@@ -6410,6 +6787,9 @@ struct PostFlightPipelineTests {
         #expect(try db.radioScores(forFlight: entryDeleteFlightID).isEmpty)
 
         // 12) Direct persist:true transcription requires commit authorization and blocks mid-run quarantine WITHOUT revision bumps
+        let noAuthSegsBefore = try db.transcriptSegments(forFlight: flightID)
+        let noAuthScoreBefore = try db.radioScore(forFlight: flightID)
+        let noAuthRevBefore = try db.transcriptRevision(forFlight: flightID)
         let noAuthTranscriber = CallCounterTranscriber(text: "Blocked without gate")
         do {
             _ = try await transcriptionService.transcribeBundle(
@@ -6422,6 +6802,11 @@ struct PostFlightPipelineTests {
         } catch let error as AudioBatchTranscriptionError {
             #expect(error == .missingCommitAuthorization)
         }
+        #expect(await noAuthTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: flightID) == noAuthSegsBefore)
+        #expect(try db.radioScore(forFlight: flightID) == noAuthScoreBefore)
+        #expect(try db.transcriptRevision(forFlight: flightID) == noAuthRevBefore)
+
         do {
             _ = try await transcriptionService.transcribeAudioFile(
                 flightID: flightID,
@@ -6437,6 +6822,9 @@ struct PostFlightPipelineTests {
             #expect(error == .missingCommitAuthorization)
         }
         #expect(await noAuthTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: flightID) == noAuthSegsBefore)
+        #expect(try db.radioScore(forFlight: flightID) == noAuthScoreBefore)
+        #expect(try db.transcriptRevision(forFlight: flightID) == noAuthRevBefore)
 
         let qDirectFlightID = UUID()
         let qDirectWriter = try FlightBundleWriter(
@@ -6490,8 +6878,13 @@ struct PostFlightPipelineTests {
         }
         appState.quarantineFlight(qDirectFlightID, reason: "Quarantined mid direct transcribeBundle")
         await qBundleGate.release()
+        guard let qBundleTaskResult = await awaitThrowingTaskBounded(qBundleTask, timeout: .seconds(5)) else {
+            qBundleTask.cancel()
+            Issue.record("Case 12a qBundleTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await qBundleTask.value
+            _ = try qBundleTaskResult.get()
             Issue.record("Expected FlightImportError.flightQuarantined on mid-run quarantined transcribeBundle")
         } catch let error as FlightImportError {
             guard case .flightQuarantined(let qID) = error, qID == qDirectFlightID else {
@@ -6539,8 +6932,13 @@ struct PostFlightPipelineTests {
         }
         appState.quarantineFlight(qDirectFlightID, reason: "Quarantined mid direct transcribeAudioFile")
         await qAudioGate.release()
+        guard let qAudioTaskResult = await awaitThrowingTaskBounded(qAudioTask, timeout: .seconds(5)) else {
+            qAudioTask.cancel()
+            Issue.record("Case 12b qAudioTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await qAudioTask.value
+            _ = try qAudioTaskResult.get()
             Issue.record("Expected FlightImportError.flightQuarantined on mid-run quarantined transcribeAudioFile")
         } catch let error as FlightImportError {
             guard case .flightQuarantined(let qID) = error, qID == qDirectFlightID else {
@@ -6595,8 +6993,13 @@ struct PostFlightPipelineTests {
         appState.quarantineFlight(standaloneQFlightID, reason: "Quarantined mid standalone runForFlight")
         await standaloneQGate.release()
 
+        guard let standaloneQTaskResult = await awaitThrowingTaskBounded(standaloneQTask, timeout: .seconds(5)) else {
+            standaloneQTask.cancel()
+            Issue.record("Case 13 standaloneQTask failed to finish within 5s after gate release")
+            return
+        }
         do {
-            _ = try await standaloneQTask.value
+            _ = try standaloneQTaskResult.get()
             Issue.record("Expected FlightImportError.flightQuarantined on mid-run quarantined standalone runForFlight")
         } catch let error as FlightImportError {
             guard case .flightQuarantined(let qID) = error, qID == standaloneQFlightID else {

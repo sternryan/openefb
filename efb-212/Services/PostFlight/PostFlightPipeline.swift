@@ -37,6 +37,7 @@ nonisolated enum PostFlightPipelineError: Error, LocalizedError, Equatable, Send
 nonisolated struct PostFlightPipelineResult: Sendable {
     let flightID: UUID
     let segments: [TranscriptSegmentRecord]
+    let persistedSegmentCount: Int
     let diarization: DiarizationResult
     let radioScore: RadioScoreSummary
     let radioScoreRecord: RadioScoreRecord
@@ -487,9 +488,10 @@ nonisolated enum PostFlightPipeline {
         )
 
         try Task.checkCancellation()
+        var persistedSegmentCount = labeledSegments.count
         let commit: () throws -> Void = {
             try Task.checkCancellation()
-            try recordingDB.savePostFlightAnalysis(
+            persistedSegmentCount = try recordingDB.savePostFlightAnalysis(
                 flightID: flightID,
                 segments: labeledSegments,
                 radioScore: scoreRecord,
@@ -502,6 +504,7 @@ nonisolated enum PostFlightPipeline {
         return PostFlightPipelineResult(
             flightID: flightID,
             segments: labeledSegments,
+            persistedSegmentCount: persistedSegmentCount,
             diarization: diarizationResult,
             radioScore: summary,
             radioScoreRecord: scoreRecord,

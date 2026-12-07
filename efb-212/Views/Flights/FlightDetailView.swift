@@ -328,7 +328,7 @@ struct FlightDetailView: View {
                 }
                 return
             }
-            flightRecord.transcriptSegmentCount = result.segments.count
+            flightRecord.transcriptSegmentCount = result.persistedSegmentCount
             var metadataSaveWarning: String?
             do {
                 try modelContext.save()

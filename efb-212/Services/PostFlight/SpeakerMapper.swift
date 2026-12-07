@@ -22,9 +22,7 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         "this", "that", "any", "no", "on", "per", "for", "upon", "with",
         "regarding", "about", "copy", "have", "got", "received", "confirm", "verify"
     ]
-    private static let requestNounFollowers: Set<String> = [
-        "is", "was", "approved", "denied", "unable", "received", "copied"
-    ]
+    private static let requestNounFollowers: Set<String> = RadioScoreCalculator.requestNounFollowers
 
     private static func hasActiveRequestVerb(in lower: String) -> Bool {
         let clauseBoundaries = CharacterSet(charactersIn: ",.;?!")
@@ -69,7 +67,10 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         audioEndTime: TimeInterval = 0
     ) -> SpeakerRole {
         _ = (audioStartTime, audioEndTime)
-        let lower = text.lowercased()
+        let lower = text
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .lowercased()
 
         var atcScore: Float = 0
         var pilotScore: Float = 0
@@ -156,7 +157,7 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         // Pilot readbacks often start with a standard acknowledgment and repeat ATC clearance words.
         let trimmedLower = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPilotAckOpener = trimmedLower.range(
-            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't|requesting|request(?!\\s+(?:is|was|approved|denied|unable)\\b))\\b",
+            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't|requesting|request(?!\\s+(?:\(RadioScoreCalculator.requestNounFollowerPattern))\\b))\\b",
             options: .regularExpression
         ) != nil
         if hasPilotAckOpener {
@@ -365,7 +366,7 @@ nonisolated struct SpeakerMapper: Sendable {
         let lower = segment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let markerRange = lower.range(of: "\\b(?:correction|disregard)\\b", options: .regularExpression) {
             let beforeMarker = String(lower[..<markerRange.lowerBound])
-            if RadioScoreCalculator.extractClearanceTokens(from: beforeMarker).isEmpty {
+            if RadioScoreCalculator.detectMentionedClearanceKinds(in: beforeMarker).isEmpty {
                 return false
             }
         }
@@ -381,9 +382,9 @@ nonisolated struct SpeakerMapper: Sendable {
             return false
         }
         let prevKinds = Set(prevTokens.map(\.kind))
-        let curTokens = RadioScoreCalculator.extractClearanceTokens(from: segment.text)
-        if !curTokens.isEmpty {
-            return Set(curTokens.map(\.kind)).isSubset(of: prevKinds)
+        let curKinds = RadioScoreCalculator.detectMentionedClearanceKinds(in: segment.text)
+        if !curKinds.isEmpty {
+            return curKinds.isSubset(of: prevKinds)
         }
         return prevTokens.contains(where: { RadioScoreCalculator.matchesReadback($0, inRawReply: segment.text) })
     }

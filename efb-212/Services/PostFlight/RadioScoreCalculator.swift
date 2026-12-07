@@ -24,6 +24,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
     static let plausibleReplyWindow: ClosedRange<Double> = 0.0...10.0
     static let readbackSearchWindowSeconds: Double = 15.0
     static let minimumLatencyPairs: Int = 3
+    static let requestNounFollowers: Set<String> = [
+        "is", "was", "approved", "denied", "unable", "received", "copied"
+    ]
+    static let requestNounFollowerPattern = "is|was|approved|denied|unable|received|copied"
 
     private static let fillerWords: Set<String> = [
         "uh", "um", "like", "so", "yeah", "well", "basically", "actually", "just"
@@ -71,14 +75,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let prohibitionPhraseRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:do\\s+not|don't|not\\s+cleared(?:\\s+to|\\s+for)?|unable\\s+to\\s+approve|cancel(?:led|ed)?)\\b",
+            pattern: "\\b(?:do\\s+not|don['\u{2019}]t|not\\s+cleared(?:\\s+to|\\s+for)?|unable\\s+to\\s+approve|cancel(?:led|ed)?)\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let bareRefusalOpenerRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:unable|negative|cannot|can't|not\\s+able)\\s*$",
+            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:unable|negative|cannot|can['\u{2019}]t|not\\s+able)\\s*$",
             options: [.caseInsensitive]
         )
     }()
@@ -116,14 +120,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let commaTrailingRefusalRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*,\\s*(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can't)\\s*(?:$|[.;!?]|,)",
+            pattern: "^\\s*,\\s*(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can['\u{2019}]t)\\s*(?:$|[.;!?]|,)",
             options: [.caseInsensitive]
         )
     }()
 
     private static let inlineTrailingRefusalRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s+(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can't)\\s*(?:$|[,.;!?])",
+            pattern: "^\\s+(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can['\u{2019}]t)\\s*(?:$|[,.;!?])",
             options: [.caseInsensitive]
         )
     }()
@@ -149,7 +153,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let compoundRequestOpenerRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:(?:(?:[a-z]+\\s+)?[a-z]{0,2}\\d[a-z0-9-]{0,6})\\s+)?(?:requesting|request(?!\\s+(?:is|was|approved|denied|unable)\\b)|(?:can|could|may|should)\\s+(?:we|i)|(?:are|were)\\s+we|(?:am|was)\\s+i)\\b",
+            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:(?:(?:[a-z]+\\s+)?[a-z]{0,2}\\d[a-z0-9-]{0,6})\\s+)?(?:requesting|request(?!\\s+(?:\(requestNounFollowerPattern))\\b)|(?:can|could|may|should)\\s+(?:we|i)|(?:are|were)\\s+we|(?:am|was)\\s+i)\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -163,7 +167,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let requestOrQueryPrefixRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i|you)|could\\s+(?:we|i|you)|may\\s+(?:we|i)|are\\s+(?:we|you)|am\\s+i|were\\s+we|was\\s+i|will\\s+you|would\\s+you|is\\s+that|do\\s+you\\s+(?:want|have|copy|accept)|should\\s+(?:we|i)|confirm|verify|say\\s+again)\\b",
+            pattern: "\\b(?:requesting|request(?!\\s+(?:\(requestNounFollowerPattern))\\b)|can\\s+(?:we|i|you)|could\\s+(?:we|i|you)|may\\s+(?:we|i)|are\\s+(?:we|you)|am\\s+i|were\\s+we|was\\s+i|will\\s+you|would\\s+you|is\\s+that|do\\s+you\\s+(?:want|have|copy|accept)|should\\s+(?:we|i)|confirm|verify|say\\s+again)\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -967,7 +971,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             "\\bgotta\\b",
             "\\bcan we\\b",
             "\\bcould you\\b",
-            "\\bwe're going to\\b",
+            "\\bwe['\u{2019}]re going to\\b",
         ]
         return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
     }()
@@ -1214,6 +1218,48 @@ nonisolated struct RadioScoreCalculator: Sendable {
             tokens.append(ClearanceToken(kind: .frequency, value: String(item.khz)))
         }
         return tokens
+    }
+
+    private static let pilotAltitudeMentionRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:maintaining|climbing(?:\\s+(?:to|and\\s+maintaining?))?|descending(?:\\s+(?:to|and\\s+maintaining?))?)\\s+(?:(?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)|(?<![0-9a-z.])(?:\\d{1,2},?\\d{3}|\\d{3})\\s*(?:feet|ft|msl)\\b|\\b(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d|\\s*(?:\(nonAltitudeUnitPattern)|feet|ft|msl)\\b)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let pilotSquawkMentionRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\bsquawking\\s+\\d{4}(?![0-9a-z]|\\.\\d)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    /// Value-independent detection of clearance kinds mentioned in pilot/reply wording
+    /// (including gerunds like `"maintaining 6000"` or wrong values) so speaker attribution does not depend on readback correctness.
+    static func detectMentionedClearanceKinds(in rawText: String) -> Set<ClearanceToken.Kind> {
+        var kinds = Set(extractClearanceTokens(from: rawText).map(\.kind))
+        let text = resolveBareNumericCorrections(in: rawText)
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        for match in pilotAltitudeMentionRegex.matches(in: text, options: [], range: range) {
+            if let r = Range(match.range, in: text), !isRequestOrQuery(in: text, matchRange: r) {
+                kinds.insert(.altitude)
+                break
+            }
+        }
+        for match in pilotSquawkMentionRegex.matches(in: text, options: [], range: range) {
+            if let r = Range(match.range, in: text), !isRequestOrQuery(in: text, matchRange: r) {
+                kinds.insert(.squawk)
+                break
+            }
+        }
+        if extractPilotHeadingMentions(from: text).contains(where: { !isRequestOrQuery(in: text, matchRange: $0.range) }) {
+            kinds.insert(.heading)
+        }
+        if extractRunwayMentions(from: text, regex: pilotRunwayRegex).contains(where: { !isRequestOrQuery(in: text, matchRange: $0.range) }) {
+            kinds.insert(.runway)
+        }
+        return kinds
     }
 
     static func matchesReadback(_ token: ClearanceToken, inRawReply rawReply: String) -> Bool {
