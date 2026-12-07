@@ -289,12 +289,14 @@ struct FlightDetailView: View {
         recordingDB: RecordingDatabase,
         modelContext: ModelContext? = nil
     ) -> RadioScoreRecord? {
-        if let segments = try? recordingDB.transcriptSegments(forFlight: flightRecord.id),
-           flightRecord.transcriptSegmentCount != segments.count {
-            flightRecord.transcriptSegmentCount = segments.count
+        guard let snapshot = try? recordingDB.flightMetadataSnapshot(forFlight: flightRecord.id) else {
+            return nil
+        }
+        if flightRecord.transcriptSegmentCount != snapshot.transcriptSegmentCount {
+            flightRecord.transcriptSegmentCount = snapshot.transcriptSegmentCount
             try? modelContext?.save()
         }
-        return try? recordingDB.radioScores(forFlight: flightRecord.id).first
+        return snapshot.latestRadioScore
     }
 
     private func loadSavedRadioScore() {

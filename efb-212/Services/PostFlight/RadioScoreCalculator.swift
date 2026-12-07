@@ -52,16 +52,18 @@ nonisolated struct RadioScoreCalculator: Sendable {
         try! NSRegularExpression(pattern: "(?<![0-9a-z.])(\\d{3}\\.\\d{1,3})(?:\\s*mhz)?(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
 
+    private static let runwayDesignatorPattern = "(\\d{1,2}(?:\\s*(?:[lcr](?![0-9a-z])|(?:left|right|center|centre)(?![0-9a-z])))?)"
+
     private static let atcRunwayRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:(hold\\s+short(?:\\s+of)?|cross|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))(?:\\s*,\\s*|\\s+)runway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)|runway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)(?:(?:\\s*,\\s*(?:wind\\b[^,.;]*,\\s*)?|\\s+)(cleared\\s+(?:for\\s+takeoff|to\\s+land)|line\\s+up\\s+and\\s+wait|hold\\s+short|cross)\\b(?!\\s+(?:of\\s+)?(?:runway|rwy)\\s+\\d))?)",
+            pattern: "\\b(?:(hold\\s+short(?:\\s+of)?|cross|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))(?:\\s*,\\s*|\\s+)runway\\s+\(runwayDesignatorPattern)(?![0-9a-z]|\\.\\d)|runway\\s+\(runwayDesignatorPattern)(?![0-9a-z]|\\.\\d)(?:(?:\\s*,\\s*(?:wind\\b[^,.;]*,\\s*)?|\\s+)(cleared\\s+(?:for\\s+takeoff|to\\s+land)|line\\s+up\\s+and\\s+wait|hold\\s+short|cross)\\b(?!\\s+(?:of\\s+)?(?:runway|rwy)\\s+\\d))?)",
             options: [.caseInsensitive]
         )
     }()
 
     private static let pilotRunwayRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:(hold(?:ing)?\\s+short(?:\\s+of)?|cross(?:ing)?|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))(?:\\s*,\\s*(?:runway|rwy)\\s+|\\s+(?:(?:runway|rwy)\\s+)?)(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)|(?:runway|rwy)\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)(?:(?:\\s*,\\s*(?:wind\\b[^,.;]*,\\s*)?|\\s+)(cleared\\s+(?:for\\s+takeoff|to\\s+land)|line\\s+up\\s+and\\s+wait|hold(?:ing)?\\s+short|cross(?:ing)?)\\b(?!\\s+(?:of\\s+)?(?:runway|rwy)\\s+\\d))?)",
+            pattern: "\\b(?:(hold(?:ing)?\\s+short(?:\\s+of)?|cross(?:ing)?|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))(?:\\s*,\\s*(?:runway|rwy)\\s+|\\s+(?:(?:runway|rwy)\\s+)?)\(runwayDesignatorPattern)(?![0-9a-z]|\\.\\d)|(?:runway|rwy)\\s+\(runwayDesignatorPattern)(?![0-9a-z]|\\.\\d)(?:(?:\\s*,\\s*(?:wind\\b[^,.;]*,\\s*)?|\\s+)(cleared\\s+(?:for\\s+takeoff|to\\s+land)|line\\s+up\\s+and\\s+wait|hold(?:ing)?\\s+short|cross(?:ing)?)\\b(?!\\s+(?:of\\s+)?(?:runway|rwy)\\s+\\d))?)",
             options: [.caseInsensitive]
         )
     }()
@@ -174,7 +176,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let bareRunwayPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d|\\s*(?:\(nonAltitudeUnitPattern)|feet|ft|msl)\\b)",
+            pattern: "^(\\s*,?\\s*)(?:(?:runway|rwy)\\s+)?\(runwayDesignatorPattern)(?![0-9a-z]|\\.\\d|\\s*(?:\(nonAltitudeUnitPattern)|feet|ft|msl)\\b)",
             options: [.caseInsensitive]
         )
     }()
@@ -1435,6 +1437,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 guard candidateRole == .pilot else { continue }
                 let gap = candidate.audioStartTime - atcSeg.audioEndTime
                 if gap >= -0.5 && gap <= Self.readbackSearchWindowSeconds {
+                    if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
+                        continue
+                    }
                     matchedPilot = candidate
                     break
                 }

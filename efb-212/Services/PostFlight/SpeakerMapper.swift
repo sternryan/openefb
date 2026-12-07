@@ -355,6 +355,12 @@ nonisolated struct SpeakerMapper: Sendable {
         return finalMapping
     }
 
+    enum NormalizedCallsign: Hashable, Sendable {
+        case gaFull(String)
+        case gaType(String)
+        case airline(String, String)
+    }
+
     private static let usTailCallsignRegex: NSRegularExpression = {
         try! NSRegularExpression(
             pattern: "\\bn(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
@@ -362,9 +368,16 @@ nonisolated struct SpeakerMapper: Sendable {
         )
     }()
 
-    private static let spokenPrefixCallsignRegex: NSRegularExpression = {
+    private static let novemberCallsignRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:november|skyhawk|cessna|cherokee|piper|cirrus|bonanza|baron|mooney|beechcraft)\\s+n?(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
+            pattern: "\\bnovember\\s+n?(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let spokenTypeCallsignRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:skyhawk|cessna|cherokee|piper|cirrus|bonanza|baron|mooney|beechcraft)\\s+n?(?=[0-9a-z]{2,5}\\b)([0-9][0-9]{0,4}[a-z]{0,2})\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -375,28 +388,64 @@ nonisolated struct SpeakerMapper: Sendable {
             options: [.caseInsensitive]
         )
     }()
-    private static func extractNormalizedCallsigns(in text: String) -> Set<String> {
+
+    static func extractNormalizedCallsigns(in text: String) -> Set<NormalizedCallsign> {
         let lower = text.lowercased()
         let fullNS = NSRange(lower.startIndex..<lower.endIndex, in: lower)
-        var result = Set<String>()
+        var result = Set<NormalizedCallsign>()
 
         for match in usTailCallsignRegex.matches(in: lower, options: [], range: fullNS) {
             if let r = Range(match.range(at: 1), in: lower) {
-                result.insert("ga:\(lower[r])")
+                result.insert(.gaFull(String(lower[r])))
             }
         }
-        for match in spokenPrefixCallsignRegex.matches(in: lower, options: [], range: fullNS) {
+        for match in novemberCallsignRegex.matches(in: lower, options: [], range: fullNS) {
             if let r = Range(match.range(at: 1), in: lower) {
-                result.insert("ga:\(lower[r])")
+                result.insert(.gaFull(String(lower[r])))
+            }
+        }
+        for match in spokenTypeCallsignRegex.matches(in: lower, options: [], range: fullNS) {
+            if let r = Range(match.range(at: 1), in: lower) {
+                result.insert(.gaType(String(lower[r])))
             }
         }
         for match in airlineCallsignRegex.matches(in: lower, options: [], range: fullNS) {
             if let carrierRange = Range(match.range(at: 1), in: lower),
                let numRange = Range(match.range(at: 2), in: lower) {
-                result.insert("airline:\(lower[carrierRange]):\(lower[numRange])")
+                result.insert(.airline(String(lower[carrierRange]), String(lower[numRange])))
             }
         }
         return result
+    }
+
+    static func callsignsCompatible(_ lhs: NormalizedCallsign, _ rhs: NormalizedCallsign) -> Bool {
+        switch (lhs, rhs) {
+        case (.gaFull(let a), .gaFull(let b)):
+            return a == b
+        case (.gaFull(let full), .gaType(let typeSuffix)), (.gaType(let typeSuffix), .gaFull(let full)):
+            if full == typeSuffix { return true }
+            return typeSuffix.count >= 2 && typeSuffix.count <= 3 && full.count > typeSuffix.count && full.hasSuffix(typeSuffix)
+        case (.gaType(let a), .gaType(let b)):
+            if a == b { return true }
+            let shorter = a.count <= b.count ? a : b
+            let longer = a.count <= b.count ? b : a
+            return shorter.count >= 2 && shorter.count <= 3 && longer.count > shorter.count && longer.hasSuffix(shorter)
+        case (.airline(let c1, let n1), .airline(let c2, let n2)):
+            return c1 == c2 && n1 == n2
+        default:
+            return false
+        }
+    }
+
+    static func hasConflictingExplicitCallsigns(atcText: String, replyText: String) -> Bool {
+        let atcCallsigns = extractNormalizedCallsigns(in: atcText)
+        let replyCallsigns = extractNormalizedCallsigns(in: replyText)
+        guard !atcCallsigns.isEmpty, !replyCallsigns.isEmpty else {
+            return false
+        }
+        return !atcCallsigns.contains { atcCS in
+            replyCallsigns.contains { replyCS in callsignsCompatible(atcCS, replyCS) }
+        }
     }
 
     private static func isLikelyVerbatimReadback(
@@ -407,9 +456,7 @@ nonisolated struct SpeakerMapper: Sendable {
         guard gap >= -0.5, gap <= RadioScoreCalculator.readbackSearchWindowSeconds else {
             return false
         }
-        let prevCallsigns = extractNormalizedCallsigns(in: previous.text)
-        let curCallsigns = extractNormalizedCallsigns(in: segment.text)
-        if !prevCallsigns.isEmpty, !curCallsigns.isEmpty, prevCallsigns.isDisjoint(with: curCallsigns) {
+        if hasConflictingExplicitCallsigns(atcText: previous.text, replyText: segment.text) {
             return false
         }
         let lower = segment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

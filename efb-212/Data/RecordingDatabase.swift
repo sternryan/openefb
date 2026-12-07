@@ -518,6 +518,22 @@ final class RecordingDatabase: @unchecked Sendable {
         }
     }
 
+    /// Read transcript segment count and latest radio score within one consistent GRDB read snapshot.
+    nonisolated func flightMetadataSnapshot(
+        forFlight flightID: UUID
+    ) throws -> (transcriptSegmentCount: Int, latestRadioScore: RadioScoreRecord?) {
+        try dbPool.read { db in
+            let segmentCount = try TranscriptSegmentRecord
+                .filter(Column("flightID") == flightID)
+                .fetchCount(db)
+            let latestScore = try RadioScoreRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("createdAt").desc)
+                .fetchOne(db)
+            return (segmentCount, latestScore)
+        }
+    }
+
     nonisolated struct FlightSummarySnapshot: Sendable {
         let trackPoints: [TrackPointRecord]
         let transcriptSegments: [TranscriptSegmentRecord]
