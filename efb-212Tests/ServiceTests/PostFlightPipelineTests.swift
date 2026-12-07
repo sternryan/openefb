@@ -9,6 +9,7 @@
 //
 
 import AVFoundation
+import Darwin
 import Foundation
 import GRDB
 import Speech
@@ -564,9 +565,40 @@ struct PostFlightPipelineTests {
         #expect(mappedProhibitBad[0].speaker == SpeakerRole.atc.rawValue)
         #expect(mappedProhibitBad[1].speaker == SpeakerRole.pilot.rawValue)
         #expect(calc.score(segments: mappedProhibitBad).readbackAccuracyScore == 0.0)
+        let prohibitGoodSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Will not cross runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+        ]
+        let mappedProhibitGood = SpeakerMapper().applySpeakerMapping(
+            segments: prohibitGoodSegs,
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedProhibitGood[0].speaker == SpeakerRole.atc.rawValue)
+        #expect(mappedProhibitGood[1].speaker == SpeakerRole.pilot.rawValue)
+        #expect(calc.score(segments: mappedProhibitGood).readbackAccuracyScore == 100.0)
+
+        // Denied landing clearance ("Not cleared to land runway 27") must give 0% for affirmative landing readback and 100% for echoing denial
         #expect(calc.calculateReadbackAccuracy(segments: [
-            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
-            TranscriptSegmentRecord(flightID: flightID, text: "Will not cross runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Not cleared to land runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "landing", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, cleared to land runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "landing", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Not cleared to land runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "landing", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Not cleared to land runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "landing", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Pilot self-correction retracts earlier same-kind mention while preserving unaffected clearance kinds
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 27, correction, holding short of runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Hold short of runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 27, correction, holding short of runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Turn right heading 270, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Right heading 270, maintain 4000, correction, maintain 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 100.0)
 
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
@@ -3120,6 +3152,115 @@ struct PostFlightPipelineTests {
         } catch let error as FlightBundleError {
             guard case .checksumMismatch = error else {
                 Issue.record("Unexpected FlightBundleError: \(error)")
+                return
+            }
+        }
+        #expect(try Data(contentsOf: stitchDest) == sentinelData)
+
+        // 8) PostFlightPipeline.runForFlight captures revision BEFORE bundle verification so deleteFlightData during bundleReader is caught
+        let rffFlightID = UUID()
+        let rffWriter = try FlightBundleWriter(
+            rootDirectory: bundleRoot,
+            flightID: rffFlightID,
+            sessionID: "20261207T062000Z_RFF",
+            source: .iphone,
+            startedAt: t0,
+            timeTrusted: true,
+            hasGPS: false
+        )
+        let rffChunker = try ChunkedWAVRecorder(directoryURL: rffWriter.bundleURL, chunkDurationSeconds: 1)
+        try await rffChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 16_000, amplitude: 700))
+        _ = try await rffChunker.finish(at: t0.addingTimeInterval(1))
+        try await rffWriter.seal(endedAt: t0.addingTimeInterval(1))
+
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: rffFlightID,
+                startedAt: t0,
+                fallbackAudioURL: nil,
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                bundleReader: { url in
+                    try db.deleteFlightData(flightID: rffFlightID)
+                    return try FlightBundleReader.read(bundleURL: url, verifyChecksums: true)
+                },
+                chunkTranscriber: CallCounterTranscriber(text: "Must not resurrect via runForFlight")
+            )
+            Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision when deleteFlightData runs inside bundleReader")
+        } catch let error as RecordingDatabase.RecordingDatabaseError {
+            guard case .staleTranscriptRevision = error else {
+                Issue.record("Unexpected RecordingDatabaseError from runForFlight delete race: \(error)")
+                return
+            }
+        }
+        #expect(try db.transcriptSegments(forFlight: rffFlightID).isEmpty)
+        #expect(try db.radioScores(forFlight: rffFlightID).isEmpty)
+
+        // 9) Nonblocking open + fstat rejects FIFO/special files immediately and enforces expected chunk byte cap in stage & stitch
+        let fifoPath = dir.appendingPathComponent("chunk-fifo.wav").path
+        #expect(fifoPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
+        let fifoChunk = VerifiedChunkInfo(
+            fileName: "chunk-00000000.wav",
+            fileURL: URL(fileURLWithPath: fifoPath),
+            receipt: nil,
+            frames: 16_000,
+            bytes: 32_044,
+            sha256: sealedBundle.chunks[0].sha256,
+            receiptVerified: false
+        )
+        let fifoBundle = LoadedFlightBundle(
+            directoryURL: sealedBundle.directoryURL,
+            manifest: sealedBundle.manifest,
+            audioProtocol: sealedBundle.audioProtocol,
+            chunks: [fifoChunk],
+            trackPoints: [],
+            phaseMarkers: [],
+            events: [],
+            files: [],
+            totalAudioDurationSeconds: 1.0,
+            totalBytes: 32_044
+        )
+        do {
+            _ = try FlightBundleReader.stageVerifiedBundle(fifoBundle)
+            Issue.record("Expected FlightBundleError.invalidManifest when staging FIFO chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected error staging FIFO: \(error)")
+                return
+            }
+        }
+        do {
+            _ = try FlightBundleReader.stitchVerifiedChunks([fifoChunk], audioProtocol: sealedBundle.audioProtocol, destinationURL: stitchDest)
+            Issue.record("Expected FlightBundleError.invalidManifest when stitching FIFO chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected error stitching FIFO: \(error)")
+                return
+            }
+        }
+        #expect(try Data(contentsOf: stitchDest) == sentinelData)
+
+        // Oversize chunk replacement (2.0s / 64,044 bytes vs expected 32,044 bytes) fails immediately via byte-count bound
+        let oversizeChunker = try ChunkedWAVRecorder(directoryURL: dir.appendingPathComponent("oversize-tmp", isDirectory: true), chunkDurationSeconds: 10)
+        try await oversizeChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 32_000, amplitude: 333))
+        _ = try await oversizeChunker.finish()
+        let oversizeWAV = dir.appendingPathComponent("oversize-tmp", isDirectory: true).appendingPathComponent("chunk-00000000.wav")
+        try Data(contentsOf: oversizeWAV).write(to: sealedBundle.chunks[1].fileURL, options: .atomic)
+        do {
+            _ = try FlightBundleReader.stageVerifiedBundle(sealedBundle)
+            Issue.record("Expected FlightBundleError.invalidManifest when staging oversize chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected error staging oversize chunk: \(error)")
+                return
+            }
+        }
+        do {
+            _ = try FlightBundleReader.stitchVerifiedChunks(sealedBundle.chunks, audioProtocol: sealedBundle.audioProtocol, destinationURL: stitchDest)
+            Issue.record("Expected FlightBundleError.invalidManifest when stitching oversize chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected error stitching oversize chunk: \(error)")
                 return
             }
         }

@@ -81,6 +81,8 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
             ("negative", 0.5),
             ("cannot", 0.55),
             ("can't", 0.55),
+            ("will not", 0.55),
+            ("won't", 0.55),
             ("request", 0.7),
             ("requesting", 0.75),
             ("with you", 0.8),
@@ -103,7 +105,7 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         // Pilot readbacks often start with a standard acknowledgment and repeat ATC clearance words.
         let trimmedLower = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPilotAckOpener = trimmedLower.range(
-            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't)\\b",
+            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't)\\b",
             options: .regularExpression
         ) != nil
         if hasPilotAckOpener {

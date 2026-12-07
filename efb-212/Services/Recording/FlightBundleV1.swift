@@ -523,8 +523,50 @@ nonisolated struct FlightBundleReader: Sendable {
         )
     }
 
+    /// Open a chunk source with `O_NONBLOCK | O_NOFOLLOW` after resolving symlinks, verify `fstat`
+    /// reports a regular file matching any positive expected byte count, and return the opened descriptor.
+    private static func openVerifiedRegularSourceFD(
+        for chunk: VerifiedChunkInfo
+    ) throws -> (reader: FileHandle, expectedBytes: Int64?, expectedSHA: String) {
+        let name = chunk.fileName
+        let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
+        guard !expectedSHA.isEmpty else {
+            throw FlightBundleError.invalidManifest("Missing SHA-256 digest for chunk \(name).")
+        }
+
+        let candidateBytes = (chunk.receipt?.bytes ?? 0) > 0 ? (chunk.receipt?.bytes ?? 0) : chunk.bytes
+        let expectedBytes: Int64? = candidateBytes > 0 ? candidateBytes : nil
+
+        let resolvedSource = chunk.fileURL.resolvingSymlinksInPath()
+        let fd = resolvedSource.path.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        }
+        guard fd >= 0 else {
+            throw FlightBundleError.invalidManifest("Failed to open source chunk \(name) (errno \(errno)).")
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw FlightBundleError.invalidManifest("Chunk \(name) is not a regular file.")
+        }
+        if let expectedBytes, Int64(st.st_size) != expectedBytes {
+            Darwin.close(fd)
+            throw FlightBundleError.invalidManifest(
+                "Chunk \(name) byte count \(st.st_size) does not match expected \(expectedBytes)."
+            )
+        }
+
+        let flags = Darwin.fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
+        return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), expectedBytes, expectedSHA)
+    }
+
     /// Copy all verified chunks from a sealed bundle into isolated regular temporary files,
-    /// verifying each newly written regular file's SHA-256 digest before returning them.
+    /// verifying each opened source fd and newly written regular file's byte count and SHA-256 digest.
     static func stageVerifiedBundle(_ bundle: LoadedFlightBundle) throws -> StagedVerifiedBundle {
         guard bundle.manifest.sealed else {
             throw FlightBundleError.invalidManifest("Bundle \(bundle.manifest.flightID) is not sealed.")
@@ -552,37 +594,50 @@ nonisolated struct FlightBundleReader: Sendable {
                     throw FlightBundleError.invalidManifest("Invalid or duplicate chunk filename '\(name)'.")
                 }
 
-                let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
-                guard !expectedSHA.isEmpty else {
-                    throw FlightBundleError.invalidManifest("Missing SHA-256 digest for chunk \(name).")
-                }
-
-                let resolvedSource = chunk.fileURL.resolvingSymlinksInPath()
-                let sourceValues = try resolvedSource.resourceValues(forKeys: [.isRegularFileKey])
-                guard sourceValues.isRegularFile == true else {
-                    throw FlightBundleError.invalidManifest("Chunk \(name) does not resolve to a regular file.")
-                }
-
-                let reader = try FileHandle(forReadingFrom: resolvedSource)
+                let (reader, expectedBytes, expectedSHA) = try openVerifiedRegularSourceFD(for: chunk)
                 defer { try? reader.close() }
 
                 let stagedURL = stagedDir.appendingPathComponent(name)
-                let fd = stagedURL.path.withCString { cPath in
+                let outFD = stagedURL.path.withCString { cPath in
                     Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
                 }
-                guard fd >= 0 else {
+                guard outFD >= 0 else {
                     throw FlightBundleError.invalidManifest("Failed to create regular staged chunk \(name) (errno \(errno)).")
                 }
 
-                let writer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                let writer = FileHandle(fileDescriptor: outFD, closeOnDealloc: true)
                 var hasher = SHA256()
+                var totalBytesRead: Int64 = 0
                 while true {
-                    let block = try reader.read(upToCount: 65_536) ?? Data()
+                    let maxRead: Int
+                    if let expectedBytes {
+                        let remaining = expectedBytes - totalBytesRead
+                        if remaining <= 0 {
+                            let extra = try reader.read(upToCount: 1) ?? Data()
+                            if !extra.isEmpty {
+                                throw FlightBundleError.invalidManifest(
+                                    "Chunk \(name) exceeded expected byte count \(expectedBytes)."
+                                )
+                            }
+                            break
+                        }
+                        maxRead = Int(min(65_536, remaining))
+                    } else {
+                        maxRead = 65_536
+                    }
+                    let block = try reader.read(upToCount: maxRead) ?? Data()
                     if block.isEmpty { break }
+                    totalBytesRead += Int64(block.count)
                     try writer.write(contentsOf: block)
                     hasher.update(data: block)
                 }
                 try writer.close()
+
+                if let expectedBytes, totalBytesRead != expectedBytes {
+                    throw FlightBundleError.invalidManifest(
+                        "Chunk \(name) byte count \(totalBytesRead) does not match expected \(expectedBytes)."
+                    )
+                }
 
                 let stagedValues = try stagedURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard stagedValues.isRegularFile == true, stagedValues.isSymbolicLink != true else {
@@ -627,8 +682,8 @@ nonisolated struct FlightBundleReader: Sendable {
         }
     }
 
-    /// Stitch verified chunks into one playable 16 kHz mono WAV while re-verifying every chunk's SHA-256
-    /// directly over the same opened file descriptor before atomically publishing to `destinationURL`.
+    /// Stitch verified chunks into one playable 16 kHz mono WAV while re-verifying every opened regular-file
+    /// descriptor's byte count and SHA-256 directly as bytes stream before atomically publishing to `destinationURL`.
     static func stitchVerifiedChunks(
         _ chunks: [VerifiedChunkInfo],
         audioProtocol: BundleProtocolV1,
@@ -660,18 +715,7 @@ nonisolated struct FlightBundleReader: Sendable {
 
         var totalPCMBytes: UInt32 = 0
         for chunk in orderedChunks {
-            let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
-            guard !expectedSHA.isEmpty else {
-                throw FlightBundleError.invalidManifest("Missing SHA-256 digest for chunk \(chunk.fileName).")
-            }
-
-            let resolvedSource = chunk.fileURL.resolvingSymlinksInPath()
-            let sourceValues = try resolvedSource.resourceValues(forKeys: [.isRegularFileKey])
-            guard sourceValues.isRegularFile == true else {
-                throw FlightBundleError.invalidManifest("Chunk \(chunk.fileName) does not resolve to a regular file.")
-            }
-
-            let inHandle = try FileHandle(forReadingFrom: resolvedSource)
+            let (inHandle, expectedBytes, expectedSHA) = try openVerifiedRegularSourceFD(for: chunk)
             defer { try? inHandle.close() }
 
             var hasher = SHA256()
@@ -681,14 +725,43 @@ nonisolated struct FlightBundleReader: Sendable {
                   String(data: headerData.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
                 throw FlightBundleError.invalidWAVHeader(chunk.fileName)
             }
+            var totalBytesRead = Int64(headerData.count)
+            if let expectedBytes, totalBytesRead > expectedBytes {
+                throw FlightBundleError.invalidManifest(
+                    "Chunk \(chunk.fileName) exceeded expected byte count \(expectedBytes)."
+                )
+            }
             hasher.update(data: headerData)
 
             while true {
-                let block = try inHandle.read(upToCount: 65_536) ?? Data()
+                let maxRead: Int
+                if let expectedBytes {
+                    let remaining = expectedBytes - totalBytesRead
+                    if remaining <= 0 {
+                        let extra = try inHandle.read(upToCount: 1) ?? Data()
+                        if !extra.isEmpty {
+                            throw FlightBundleError.invalidManifest(
+                                "Chunk \(chunk.fileName) exceeded expected byte count \(expectedBytes)."
+                            )
+                        }
+                        break
+                    }
+                    maxRead = Int(min(65_536, remaining))
+                } else {
+                    maxRead = 65_536
+                }
+                let block = try inHandle.read(upToCount: maxRead) ?? Data()
                 if block.isEmpty { break }
+                totalBytesRead += Int64(block.count)
                 hasher.update(data: block)
                 try outHandle.write(contentsOf: block)
                 totalPCMBytes &+= UInt32(block.count)
+            }
+
+            if let expectedBytes, totalBytesRead != expectedBytes {
+                throw FlightBundleError.invalidManifest(
+                    "Chunk \(chunk.fileName) byte count \(totalBytesRead) does not match expected \(expectedBytes)."
+                )
             }
 
             let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()

@@ -317,7 +317,11 @@ struct FlightDetailView: View {
             try? modelContext.save()
             radioScore = result.radioScoreRecord
             if result.usedDiarizationFallback {
-                analysisStatusNote = "Completed using text-based speaker classification (no diarization model weights bundled)."
+                if let reason = result.diarizationFallbackReason, !reason.isEmpty {
+                    analysisStatusNote = "Completed using text-based speaker attribution (\(reason))."
+                } else {
+                    analysisStatusNote = "Completed using text-based speaker attribution."
+                }
             } else {
                 analysisStatusNote = "Completed on-device analysis (\(result.segments.count) segments)."
             }

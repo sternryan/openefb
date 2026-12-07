@@ -104,6 +104,29 @@ nonisolated struct RadioScoreCalculator: Sendable {
         )
     }()
 
+    private static let trailingNegationWordRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:not|no)\\s+$", options: [.caseInsensitive])
+    }()
+
+    private static let correctionMarkerRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:correction|disregard)\\b", options: [.caseInsensitive])
+    }()
+
+    private static let runwayActionKeywordRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:hold(?:ing)?\\s+short|cross(?:ing)?|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let anyAltitudeMentionRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:flight\\s+level|fl)\\s*\\d{3}\\b|\\b\\d{3,5}\\b", options: [.caseInsensitive])
+    }()
+
+    private static let anySquawkMentionRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:squawk|squawking|transponder)\\s+\\d{4}\\b|\\b\\d{4}\\b", options: [.caseInsensitive])
+    }()
+
     static func normalizeRunwayAction(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let lower = raw
@@ -207,7 +230,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
         let localStr = String(localClausePrefix)
         let localRange = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
-        if refusalPhraseRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
+        if refusalPhraseRegex.firstMatch(in: localStr, options: [], range: localRange) != nil
+            || trailingNegationWordRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
             return true
         }
 
@@ -263,7 +287,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
         let localStr = String(localClausePrefix)
         let localRange = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
-        if prohibitionPhraseRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
+        if prohibitionPhraseRegex.firstMatch(in: localStr, options: [], range: localRange) != nil
+            || trailingNegationWordRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
             return true
         }
 
@@ -283,6 +308,26 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
         }
         return false
+    }
+
+    private static func filterRetractedMentions<T>(
+        _ mentions: [T],
+        in text: String,
+        rangeOf: (T) -> Range<String.Index>,
+        hasKindReplacementAfterCorrection: (String) -> Bool
+    ) -> [T] {
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let markers = correctionMarkerRegex.matches(in: text, options: [], range: fullRange)
+        guard let lastMarker = markers.last,
+              let markerRange = Range(lastMarker.range, in: text) else {
+            return mentions
+        }
+        let markerWord = text[markerRange].lowercased()
+        let afterMarker = String(text[markerRange.upperBound...])
+        if markerWord == "disregard" || hasKindReplacementAfterCorrection(afterMarker) {
+            return mentions.filter { rangeOf($0).lowerBound >= markerRange.upperBound }
+        }
+        return mentions
     }
 
     private static let decimalTokenRegex: NSRegularExpression = {
@@ -528,7 +573,19 @@ nonisolated struct RadioScoreCalculator: Sendable {
         let pattern: String
         switch token.kind {
         case .runway:
-            let allReplyRunways = extractRunwayMentions(from: normalizedReply, regex: pilotRunwayRegex)
+            let rawRunways = extractRunwayMentions(from: normalizedReply, regex: pilotRunwayRegex)
+            let allReplyRunways = filterRetractedMentions(
+                rawRunways,
+                in: normalizedReply,
+                rangeOf: { $0.range },
+                hasKindReplacementAfterCorrection: { after in
+                    if !extractRunwayMentions(from: after, regex: pilotRunwayRegex).isEmpty {
+                        return true
+                    }
+                    let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
+                    return runwayActionKeywordRegex.firstMatch(in: after, options: [], range: nsRange) != nil
+                }
+            )
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2 {
                 let expectedAction = parts[0]
@@ -559,8 +616,15 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     && !isMatchRefused(in: normalizedReply, matchRange: $0.range)
             }
         case .heading:
-            let mentions = extractPilotHeadingMentions(from: normalizedReply)
-                .filter { !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
+            let activeHeadings = filterRetractedMentions(
+                extractPilotHeadingMentions(from: normalizedReply),
+                in: normalizedReply,
+                rangeOf: { $0.range },
+                hasKindReplacementAfterCorrection: { after in
+                    !extractPilotHeadingMentions(from: after).isEmpty
+                }
+            )
+            let mentions = activeHeadings.filter { !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2 {
                 let expectedDir = parts[0]
@@ -573,15 +637,24 @@ nonisolated struct RadioScoreCalculator: Sendable {
         case .frequency:
             guard let expectedKHz = Int(token.value) else { return false }
             let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
-            return candidateFrequencyRegex.matches(in: normalizedReply, options: [], range: range).contains { match in
+            let rawFreqMatches = candidateFrequencyRegex.matches(in: normalizedReply, options: [], range: range).compactMap { match -> (khz: Int, range: Range<String.Index>)? in
                 guard match.numberOfRanges >= 2,
                       let fullRange = Range(match.range, in: normalizedReply),
                       let tokRange = Range(match.range(at: 1), in: normalizedReply),
                       let khz = parseVHFComFrequencyKHz(String(normalizedReply[tokRange])) else {
-                    return false
+                    return nil
                 }
-                return khz == expectedKHz && !isMatchRefused(in: normalizedReply, matchRange: fullRange)
+                return (khz, fullRange)
             }
+            let activeFreqMatches = filterRetractedMentions(
+                rawFreqMatches,
+                in: normalizedReply,
+                rangeOf: { $0.range },
+                hasKindReplacementAfterCorrection: { after in
+                    !extractVHFComFrequenciesKHz(from: after).isEmpty
+                }
+            )
+            return activeFreqMatches.contains { $0.khz == expectedKHz && !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
         case .altitude:
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
@@ -595,10 +668,20 @@ nonisolated struct RadioScoreCalculator: Sendable {
             return false
         }
         let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
-        return regex.matches(in: normalizedReply, options: [], range: range).contains { match in
-            guard let matchRange = Range(match.range, in: normalizedReply) else { return false }
-            return !isMatchRefused(in: normalizedReply, matchRange: matchRange)
+        let rawMatches = regex.matches(in: normalizedReply, options: [], range: range).compactMap { match -> Range<String.Index>? in
+            Range(match.range, in: normalizedReply)
         }
+        let replacementRegex = (token.kind == .squawk) ? Self.anySquawkMentionRegex : Self.anyAltitudeMentionRegex
+        let activeMatches = filterRetractedMentions(
+            rawMatches,
+            in: normalizedReply,
+            rangeOf: { $0 },
+            hasKindReplacementAfterCorrection: { after in
+                let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
+                return replacementRegex.firstMatch(in: after, options: [], range: nsRange) != nil
+            }
+        )
+        return activeMatches.contains { !isMatchRefused(in: normalizedReply, matchRange: $0) }
     }
 
     func calculateReadbackAccuracy(segments: [TranscriptSegmentRecord]) -> Double? {

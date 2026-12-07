@@ -224,11 +224,13 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         try commitCriticalSection?(flightID) {}
+        let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
         switch locateSealedBundle(
             forFlightID: flightID,
             bundlesDirectory: bundlesDirectory,
@@ -244,6 +246,7 @@ nonisolated enum PostFlightPipeline {
                 chunkTranscriber: chunkTranscriber,
                 diarizer: diarizer,
                 noisePreprocessor: noisePreprocessor,
+                expectedTranscriptRevision: resolvedRevision,
                 commitCriticalSection: commitCriticalSection,
                 onProgress: onProgress
             )
@@ -265,6 +268,7 @@ nonisolated enum PostFlightPipeline {
                 chunkTranscriber: chunkTranscriber,
                 diarizer: diarizer,
                 noisePreprocessor: noisePreprocessor,
+                expectedTranscriptRevision: resolvedRevision,
                 commitCriticalSection: commitCriticalSection,
                 onProgress: onProgress
             )
@@ -284,13 +288,14 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         let flightID = bundle.manifest.flightID
         try commitCriticalSection?(flightID) {}
-        let expectedTranscriptRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+        let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
 
         let staged: StagedVerifiedBundle
         do {
@@ -338,7 +343,7 @@ nonisolated enum PostFlightPipeline {
             flightID: flightID,
             audioURL: workingAudioURL,
             rawSegments: rawSegments,
-            expectedTranscriptRevision: expectedTranscriptRevision,
+            expectedTranscriptRevision: resolvedRevision,
             ownAircraftTail: ownAircraftTail ?? bundle.manifest.aircraftTail,
             pipelineID: pipelineID,
             recordingDB: recordingDB,
@@ -363,12 +368,13 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         try commitCriticalSection?(flightID) {}
-        let expectedTranscriptRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+        let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
 
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
@@ -392,7 +398,7 @@ nonisolated enum PostFlightPipeline {
             flightID: flightID,
             audioURL: audioURL,
             rawSegments: rawSegments,
-            expectedTranscriptRevision: expectedTranscriptRevision,
+            expectedTranscriptRevision: resolvedRevision,
             ownAircraftTail: ownAircraftTail,
             pipelineID: pipelineID,
             recordingDB: recordingDB,
