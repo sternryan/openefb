@@ -96,7 +96,8 @@ final class ReplayViewModel {
     nonisolated static func stageTrustedAudio(
         storedPath: String?,
         recordingsRoot: URL? = nil,
-        appSupportRoot: URL? = nil
+        appSupportRoot: URL? = nil,
+        onBlockCopied: (@Sendable (Int) throws -> Void)? = nil
     ) -> StagedAudioFile? {
         guard let resolved = resolveCandidateAudioURL(
             storedPath: storedPath,
@@ -108,7 +109,8 @@ final class ReplayViewModel {
         return try? FlightBundleReader.stageRegularFile(
             from: resolved.candidateURL,
             trustedRoot: resolved.rawRecordingsRoot,
-            fileNamePrefix: "replay-audio"
+            fileNamePrefix: "replay-audio",
+            onBlockCopied: onBlockCopied
         )
     }
 
@@ -149,15 +151,26 @@ final class ReplayViewModel {
         }
 
         let task = Task { [weak self] in
-            let stagedAudio = await Task.detached(priority: .userInitiated) {
+            let stagingWorker = Task.detached(priority: .userInitiated) {
                 await stager(storedAudioPath)
-            }.value
+            }
+            let stagedAudio = await withTaskCancellationHandler {
+                await stagingWorker.value
+            } onCancel: {
+                stagingWorker.cancel()
+            }
 
             guard let self,
                   !Task.isCancelled,
-                  self.loadGeneration == myGen,
-                  !appState.isFlightQuarantined(flightID) else {
+                  self.loadGeneration == myGen else {
                 stagedAudio?.cleanup()
+                return
+            }
+
+            guard !appState.isFlightQuarantined(flightID) else {
+                stagedAudio?.cleanup()
+                self.loadError = "Flight replay is unavailable while recovery quarantine is active."
+                self.isLoading = false
                 return
             }
 

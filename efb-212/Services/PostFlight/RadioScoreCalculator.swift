@@ -90,6 +90,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
         )
     }()
 
+    private static let refusalCorrectionResetRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:but|however|instead|request(?:ing)?|affirmative|wilco|roger|able)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
     private static let commaTrailingRefusalRegex: NSRegularExpression = {
         try! NSRegularExpression(
             pattern: "^\\s*,\\s*(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can't)\\s*(?:$|[.;!?]|,)",
@@ -161,7 +168,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let clauseAltitudeHintRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?|altitude)\\s+\\d{3,5}\\b|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
+            pattern: "\\b(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?|altitude)\\s+\\d{3,5}(?!\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)(?![0-9a-z]|\\.\\d)|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -175,7 +182,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let anyAltitudeMentionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d))",
+            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b))",
             options: [.caseInsensitive]
         )
     }()
@@ -303,6 +310,49 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return nil
     }
 
+    private static func hasPrecedingCorrectionClauseSubject(
+        sentencePrefix: Substring,
+        localClause: String,
+        resetRegex: NSRegularExpression,
+        evaluatePriorClause: (String) -> Bool
+    ) -> Bool {
+        let localRange = NSRange(localClause.startIndex..<localClause.endIndex, in: localClause)
+        guard resetRegex.firstMatch(in: localClause, options: [], range: localRange) == nil else {
+            return false
+        }
+        let sentencePrefixStr = String(sentencePrefix)
+        let spNS = NSRange(sentencePrefixStr.startIndex..<sentencePrefixStr.endIndex, in: sentencePrefixStr)
+        let markerMatches = correctionMarkerRegex.matches(in: sentencePrefixStr, options: [], range: spNS)
+        guard let lastMarker = markerMatches.last,
+              let markerRange = Range(lastMarker.range, in: sentencePrefixStr),
+              sentencePrefixStr[markerRange].lowercased() == "correction" else {
+            return false
+        }
+        var afterIdx = markerRange.upperBound
+        while afterIdx < sentencePrefixStr.endIndex, sentencePrefixStr[afterIdx].isWhitespace {
+            afterIdx = sentencePrefixStr.index(after: afterIdx)
+        }
+        if afterIdx < sentencePrefixStr.endIndex, sentencePrefixStr[afterIdx] == "," {
+            afterIdx = sentencePrefixStr.index(after: afterIdx)
+            while afterIdx < sentencePrefixStr.endIndex, sentencePrefixStr[afterIdx].isWhitespace {
+                afterIdx = sentencePrefixStr.index(after: afterIdx)
+            }
+        }
+        let postMarker = String(sentencePrefixStr[afterIdx...])
+        let postNS = NSRange(postMarker.startIndex..<postMarker.endIndex, in: postMarker)
+        guard !postMarker.contains(","),
+              resetRegex.firstMatch(in: postMarker, options: [], range: postNS) == nil else {
+            return false
+        }
+        var priorSub = sentencePrefixStr[..<markerRange.lowerBound]
+        while let last = priorSub.last, last.isWhitespace || last == "," {
+            priorSub = priorSub.dropLast()
+        }
+        let priorStr = String(priorSub)
+        guard !priorStr.isEmpty else { return false }
+        return evaluatePriorClause(priorStr)
+    }
+
     private static func isMatchRefused(in text: String, matchRange: Range<String.Index>) -> Bool {
         let prefix = text[..<matchRange.lowerBound]
         let sentencePrefix: Substring
@@ -340,6 +390,17 @@ nonisolated struct RadioScoreCalculator: Sendable {
             if bareRefusalOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil {
                 return true
             }
+        }
+
+        if hasPrecedingCorrectionClauseSubject(
+            sentencePrefix: sentencePrefix,
+            localClause: localStr,
+            resetRegex: refusalCorrectionResetRegex,
+            evaluatePriorClause: { priorStr in
+                isMatchRefused(in: priorStr, matchRange: priorStr.endIndex..<priorStr.endIndex)
+            }
+        ) {
+            return true
         }
 
         let suffix = text[matchRange.upperBound...]
@@ -439,38 +500,15 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
         }
 
-        if refusalContrastPivotRegex.firstMatch(in: localStr, options: [], range: localRange) == nil {
-            let sentencePrefixStr = String(sentencePrefix)
-            let spNS = NSRange(sentencePrefixStr.startIndex..<sentencePrefixStr.endIndex, in: sentencePrefixStr)
-            let markerMatches = correctionMarkerRegex.matches(in: sentencePrefixStr, options: [], range: spNS)
-            if let lastMarker = markerMatches.last,
-               let markerRange = Range(lastMarker.range, in: sentencePrefixStr),
-               sentencePrefixStr[markerRange].lowercased() == "correction" {
-                var afterIdx = markerRange.upperBound
-                while afterIdx < sentencePrefixStr.endIndex, sentencePrefixStr[afterIdx].isWhitespace {
-                    afterIdx = sentencePrefixStr.index(after: afterIdx)
-                }
-                if afterIdx < sentencePrefixStr.endIndex, sentencePrefixStr[afterIdx] == "," {
-                    afterIdx = sentencePrefixStr.index(after: afterIdx)
-                    while afterIdx < sentencePrefixStr.endIndex, sentencePrefixStr[afterIdx].isWhitespace {
-                        afterIdx = sentencePrefixStr.index(after: afterIdx)
-                    }
-                }
-                let postMarker = String(sentencePrefixStr[afterIdx...])
-                let postNS = NSRange(postMarker.startIndex..<postMarker.endIndex, in: postMarker)
-                if !postMarker.contains(","),
-                   refusalContrastPivotRegex.firstMatch(in: postMarker, options: [], range: postNS) == nil {
-                    var priorSub = sentencePrefixStr[..<markerRange.lowerBound]
-                    while let last = priorSub.last, last.isWhitespace || last == "," {
-                        priorSub = priorSub.dropLast()
-                    }
-                    let priorStr = String(priorSub)
-                    if !priorStr.isEmpty,
-                       isRequestOrQuery(in: priorStr, matchRange: priorStr.endIndex..<priorStr.endIndex) {
-                        return true
-                    }
-                }
+        if hasPrecedingCorrectionClauseSubject(
+            sentencePrefix: sentencePrefix,
+            localClause: localStr,
+            resetRegex: refusalContrastPivotRegex,
+            evaluatePriorClause: { priorStr in
+                isRequestOrQuery(in: priorStr, matchRange: priorStr.endIndex..<priorStr.endIndex)
             }
+        ) {
+            return true
         }
 
         let suffix = text[matchRange.upperBound...]
@@ -1172,7 +1210,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d)"
             } else {
                 let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)"
-                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z.])\(escaped)\(nonAltitudeUnitLookahead))"
+                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escaped)\(nonAltitudeUnitLookahead))"
             }
         }
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {

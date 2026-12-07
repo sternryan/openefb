@@ -418,6 +418,9 @@ nonisolated struct FlightBundleReader: Sendable {
         let wavURLs = contents
             .filter { $0.pathExtension.lowercased() == "wav" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let receiptURLs = contents
+            .filter { $0.lastPathComponent.lowercased().hasSuffix(".wav.done.json") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
         var verifiedChunks: [VerifiedChunkInfo] = []
         var totalFrames: Int64 = 0
@@ -519,6 +522,16 @@ nonisolated struct FlightBundleReader: Sendable {
                       chunk.bytes == receipt.bytes else {
                     throw FlightBundleError.invalidManifest(
                         "Sealed bundle chunk \(chunk.fileName) is missing a valid verified receipt."
+                    )
+                }
+            }
+            let verifiedWAVNames = Set(verifiedChunks.map(\.fileName))
+            for receiptURL in receiptURLs {
+                let receiptName = receiptURL.lastPathComponent
+                let expectedWAVName = String(receiptName.dropLast(".done.json".count))
+                guard verifiedWAVNames.contains(expectedWAVName) else {
+                    throw FlightBundleError.invalidManifest(
+                        "Sealed bundle receipt \(receiptName) references missing audio chunk \(expectedWAVName)."
                     )
                 }
             }
@@ -924,7 +937,8 @@ nonisolated struct FlightBundleReader: Sendable {
     static func stageRegularFile(
         from sourceURL: URL,
         trustedRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
-        fileNamePrefix: String = "standalone-source"
+        fileNamePrefix: String = "standalone-source",
+        onBlockCopied: (@Sendable (Int) throws -> Void)? = nil
     ) throws -> StagedAudioFile {
         let cleanPrefix = fileNamePrefix.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
         let safePrefix = cleanPrefix.isEmpty ? "staged-audio" : cleanPrefix
@@ -954,12 +968,22 @@ nonisolated struct FlightBundleReader: Sendable {
             }
 
             let writer = FileHandle(fileDescriptor: outFD, closeOnDealloc: true)
-            while true {
-                let block = try reader.read(upToCount: 65_536) ?? Data()
-                if block.isEmpty { break }
-                try writer.write(contentsOf: block)
+            do {
+                var blockIndex = 0
+                while true {
+                    try Task.checkCancellation()
+                    let block = try reader.read(upToCount: 65_536) ?? Data()
+                    if block.isEmpty { break }
+                    try onBlockCopied?(blockIndex)
+                    try Task.checkCancellation()
+                    try writer.write(contentsOf: block)
+                    blockIndex += 1
+                }
+                try writer.close()
+            } catch {
+                try? writer.close()
+                throw error
             }
-            try writer.close()
 
             let stagedValues = try stagedURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard stagedValues.isRegularFile == true, stagedValues.isSymbolicLink != true else {
@@ -1008,10 +1032,17 @@ nonisolated struct FlightBundleReader: Sendable {
 
         var expectedTotalPCMBytes: Int64 = 0
         for chunk in orderedChunks {
-            let chunkPCM = max(Int64(0), (chunk.receipt?.bytes ?? chunk.bytes) - 44)
+            guard let receipt = chunk.receipt,
+                  !receipt.sha256.isEmpty,
+                  receipt.bytes >= 44,
+                  chunk.bytes >= 44 else {
+                throw FlightBundleError.invalidManifest(
+                    "Sealed chunk \(chunk.fileName) is missing a valid receipt with at least a 44-byte WAV header."
+                )
+            }
             expectedTotalPCMBytes = try checkedAccumulateWAVPCMBytes(
                 current: expectedTotalPCMBytes,
-                adding: chunkPCM,
+                adding: receipt.bytes - 44,
                 context: chunk.fileName
             )
         }
