@@ -141,7 +141,10 @@ struct ExternalTranscriptionSettingsView: View {
                     Button("Save Token") {
                         saveToken()
                     }
-                    .disabled(apiTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(
+                        apiTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || ExternalTranscriptionConfig.validatedBaseURL(from: baseURLString) == nil
+                    )
 
                     Spacer()
 
@@ -194,7 +197,10 @@ struct ExternalTranscriptionSettingsView: View {
             loadState()
         }
         .onChange(of: isEnabled) { _, _ in persistConfig() }
-        .onChange(of: baseURLString) { _, _ in persistConfig() }
+        .onChange(of: baseURLString) { _, _ in
+            persistConfig()
+            refreshTokenStatus()
+        }
         .onChange(of: modelID) { _, _ in persistConfig() }
         .onChange(of: timeoutSeconds) { _, _ in persistConfig() }
     }
@@ -205,7 +211,15 @@ struct ExternalTranscriptionSettingsView: View {
         baseURLString = cfg.baseURLString
         modelID = cfg.modelID
         timeoutSeconds = cfg.timeoutSeconds
-        hasStoredToken = (try? store.loadToken()) != nil
+        refreshTokenStatus()
+    }
+
+    private func refreshTokenStatus() {
+        if let url = ExternalTranscriptionConfig.validatedBaseURL(from: baseURLString) {
+            hasStoredToken = (try? store.loadToken(for: url)) != nil
+        } else {
+            hasStoredToken = false
+        }
     }
 
     private func persistConfig() {
@@ -221,10 +235,14 @@ struct ExternalTranscriptionSettingsView: View {
 
     private func saveToken() {
         keyErrorMessage = nil
+        guard let url = ExternalTranscriptionConfig.validatedBaseURL(from: baseURLString) else {
+            keyErrorMessage = "Enter a valid http:// or https:// base URL before saving a token."
+            return
+        }
         do {
-            try store.saveToken(apiTokenInput)
+            try store.saveToken(apiTokenInput, for: url)
             apiTokenInput = ""
-            hasStoredToken = (try store.loadToken()) != nil
+            refreshTokenStatus()
         } catch {
             keyErrorMessage = error.localizedDescription
         }
@@ -232,8 +250,12 @@ struct ExternalTranscriptionSettingsView: View {
 
     private func clearToken() {
         keyErrorMessage = nil
+        guard let url = ExternalTranscriptionConfig.validatedBaseURL(from: baseURLString) else {
+            hasStoredToken = false
+            return
+        }
         do {
-            try store.deleteToken()
+            try store.deleteToken(for: url)
             apiTokenInput = ""
             hasStoredToken = false
         } catch {
@@ -260,7 +282,7 @@ struct ExternalTranscriptionSettingsView: View {
         defer { isTestingConnection = false }
 
         do {
-            let token = try store.loadToken()
+            let token = try store.loadToken(for: url)
             let client = ExternalSTTClient(
                 baseURL: url,
                 modelID: trimmedModel,

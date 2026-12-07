@@ -25,24 +25,19 @@ nonisolated enum ExternalSTTKeychainError: Error, LocalizedError, Equatable, Sen
 }
 
 nonisolated protocol ExternalSTTKeychainStore: Sendable {
-    func readToken() throws -> String?
-    func saveToken(_ token: String) throws
-    func deleteToken() throws
+    func readToken(for account: String) throws -> String?
+    func saveToken(_ token: String, for account: String) throws
+    func deleteToken(for account: String) throws
 }
 
 nonisolated struct KeychainExternalSTTStore: ExternalSTTKeychainStore, Sendable {
     let service: String
-    let account: String
 
-    init(
-        service: String = "app.openefb.external-stt",
-        account: String = "api-token"
-    ) {
+    init(service: String = "app.openefb.external-stt") {
         self.service = service
-        self.account = account
     }
 
-    private func baseQuery() -> [String: Any] {
+    private func baseQuery(for account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -50,8 +45,8 @@ nonisolated struct KeychainExternalSTTStore: ExternalSTTKeychainStore, Sendable 
         ]
     }
 
-    func readToken() throws -> String? {
-        var query = baseQuery()
+    func readToken(for account: String) throws -> String? {
+        var query = baseQuery(for: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -71,17 +66,17 @@ nonisolated struct KeychainExternalSTTStore: ExternalSTTKeychainStore, Sendable 
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    func saveToken(_ token: String) throws {
+    func saveToken(_ token: String, for account: String) throws {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            try deleteToken()
+            try deleteToken(for: account)
             return
         }
         guard let data = trimmed.data(using: .utf8) else {
             throw ExternalSTTKeychainError.encodingFailed
         }
 
-        let query = baseQuery()
+        let query = baseQuery(for: account)
         let updateAttributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -103,8 +98,8 @@ nonisolated struct KeychainExternalSTTStore: ExternalSTTKeychainStore, Sendable 
         }
     }
 
-    func deleteToken() throws {
-        let status = SecItemDelete(baseQuery() as CFDictionary)
+    func deleteToken(for account: String) throws {
+        let status = SecItemDelete(baseQuery(for: account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw ExternalSTTKeychainError.unexpectedStatus(status)
         }
@@ -147,10 +142,25 @@ nonisolated struct ExternalTranscriptionConfig: Codable, Sendable, Equatable {
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = components.host,
-              !host.isEmpty else {
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil else {
             return nil
         }
         return components.url
+    }
+
+    static func originKey(for url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let effectivePort = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(effectivePort)"
     }
 
     var validatedBaseURL: URL? {
@@ -209,16 +219,25 @@ nonisolated final class ExternalTranscriptionSettingsStore: @unchecked Sendable 
         }
     }
 
-    func loadToken() throws -> String? {
-        try keychain.readToken()
+    func loadToken(for baseURL: URL) throws -> String? {
+        guard let account = ExternalTranscriptionConfig.originKey(for: baseURL) else {
+            return nil
+        }
+        return try keychain.readToken(for: account)
     }
 
-    func saveToken(_ token: String) throws {
-        try keychain.saveToken(token)
+    func saveToken(_ token: String, for baseURL: URL) throws {
+        guard let account = ExternalTranscriptionConfig.originKey(for: baseURL) else {
+            throw ExternalSTTError.invalidConfiguration("Enter a valid http:// or https:// base URL before saving a token.")
+        }
+        try keychain.saveToken(token, for: account)
     }
 
-    func deleteToken() throws {
-        try keychain.deleteToken()
+    func deleteToken(for baseURL: URL) throws {
+        guard let account = ExternalTranscriptionConfig.originKey(for: baseURL) else {
+            return
+        }
+        try keychain.deleteToken(for: account)
     }
 
     func buildClient(session: URLSession = .shared) throws -> ExternalSTTClient {
@@ -233,7 +252,7 @@ nonisolated final class ExternalTranscriptionSettingsStore: @unchecked Sendable 
         guard !model.isEmpty else {
             throw ExternalSTTError.invalidConfiguration("Enter a model ID in External STT Settings.")
         }
-        let token = try loadToken()
+        let token = try loadToken(for: baseURL)
         return ExternalSTTClient(
             baseURL: baseURL,
             modelID: model,

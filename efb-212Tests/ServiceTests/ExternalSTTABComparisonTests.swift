@@ -19,21 +19,25 @@ struct ExternalSTTABComparisonTests {
 
     private nonisolated final class InMemoryKeychainStore: ExternalSTTKeychainStore, @unchecked Sendable {
         private let lock = NSLock()
-        private var stored: String?
+        private var stored: [String: String] = [:]
 
-        func readToken() throws -> String? {
-            lock.withLock { stored }
+        func readToken(for account: String) throws -> String? {
+            lock.withLock { stored[account] }
         }
 
-        func saveToken(_ token: String) throws {
+        func saveToken(_ token: String, for account: String) throws {
             let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
             lock.withLock {
-                stored = trimmed.isEmpty ? nil : trimmed
+                if trimmed.isEmpty {
+                    stored.removeValue(forKey: account)
+                } else {
+                    stored[account] = trimmed
+                }
             }
         }
 
-        func deleteToken() throws {
-            lock.withLock { stored = nil }
+        func deleteToken(for account: String) throws {
+            lock.withLock { _ = stored.removeValue(forKey: account) }
         }
     }
 
@@ -143,35 +147,52 @@ struct ExternalSTTABComparisonTests {
         #expect(initial.timeoutSeconds == 60.0)
         #expect(initial.isReadyForTranscription == false)
 
-        // URL validation rejects non-HTTP schemes, empty strings, and missing hosts; trims trailing slashes
+        // URL validation rejects non-HTTP schemes, credentials, queries, fragments, and missing hosts; trims trailing slashes
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "") == nil)
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "file:///tmp/audio") == nil)
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "https://") == nil)
-        #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "  https://stt.example.com/proxy/  ")?.absoluteString == "https://stt.example.com/proxy")
+        #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "https://user:pass@stt.example.com") == nil)
+        #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "https://stt.example.com?q=1") == nil)
+        let providerAURL = try #require(ExternalTranscriptionConfig.validatedBaseURL(from: "  https://stt.example.com/proxy/  "))
+        #expect(providerAURL.absoluteString == "https://stt.example.com/proxy")
 
-        // Saving secret token must never write the token into UserDefaults
-        let secret = "fixture-token-value-\(UUID().uuidString)"
-        try store.saveToken(secret)
-        #expect(try store.loadToken() == secret)
+        // Saving token scopes Keychain storage to the endpoint origin and never writes into UserDefaults
+        let secretA = "fixture-token-value-\(UUID().uuidString)"
+        try store.saveToken(secretA, for: providerAURL)
+        #expect(try store.loadToken(for: providerAURL) == secretA)
         store.saveConfig(ExternalTranscriptionConfig(
             isEnabled: true,
-            baseURLString: "https://stt.example.com/",
+            baseURLString: "https://stt.example.com/proxy/",
             modelID: "  whisper-large-v3  ",
             timeoutSeconds: 999.0 // clamps to 300
         ))
         let persistedDict = defaults.persistentDomain(forName: suiteName) ?? [:]
-        #expect(persistedDict.values.contains { "\($0)".contains(secret) } == false)
+        #expect(persistedDict.values.contains { "\($0)".contains(secretA) } == false)
         let loaded = store.loadConfig()
         #expect(loaded.timeoutSeconds == 300.0)
         #expect(loaded.modelID == "whisper-large-v3")
         #expect(loaded.isReadyForTranscription == true)
 
-        let builtClient = try store.buildClient()
-        #expect(builtClient.apiToken == secret)
-        #expect(builtClient.modelID == "whisper-large-v3")
+        let builtClientA = try store.buildClient()
+        #expect(builtClientA.apiToken == secretA)
+        #expect(builtClientA.modelID == "whisper-large-v3")
 
-        try store.deleteToken()
-        #expect(try store.loadToken() == nil)
+        // Switching to a different origin (different host, scheme, or port) must not inherit provider A's token
+        let providerBHostURL = try #require(URL(string: "https://other.example.com"))
+        let providerBPortURL = try #require(URL(string: "https://stt.example.com:8443"))
+        #expect(try store.loadToken(for: providerBHostURL) == nil)
+        #expect(try store.loadToken(for: providerBPortURL) == nil)
+
+        store.saveConfig(ExternalTranscriptionConfig(
+            isEnabled: true,
+            baseURLString: providerBHostURL.absoluteString,
+            modelID: "whisper-large-v3"
+        ))
+        let builtClientB = try store.buildClient()
+        #expect(builtClientB.apiToken == nil)
+
+        try store.deleteToken(for: providerAURL)
+        #expect(try store.loadToken(for: providerAURL) == nil)
     }
 
     @Test func externalSTTClientConnectionMultipartRetryAndAuthErrorHygiene() async throws {
@@ -461,8 +482,75 @@ struct ExternalSTTABComparisonTests {
         }
         #expect(try db.abComparisonRun(forFlight: flightID, pipelineID: ABPipelineKind.externalSTT.rawValue)?.modelID == "external-stt-v2")
 
-        // deleteFlightData removes ab_comparison_runs along with all other flight rows
-        try db.deleteFlightData(flightID: flightID)
+        // Provider switch integration check: switching host sends NO Authorization header to provider B until B has its own token
+        let switchSuite = "openefb.test.switch.\(UUID().uuidString)"
+        let switchDefaults = try #require(UserDefaults(suiteName: switchSuite))
+        defer { switchDefaults.removePersistentDomain(forName: switchSuite) }
+        let switchStore = ExternalTranscriptionSettingsStore(defaults: switchDefaults, keychain: InMemoryKeychainStore())
+        let hostA = "mock-a-\(UUID().uuidString).local"
+        let hostB = "mock-b-\(UUID().uuidString).local"
+        defer {
+            MockSTTURLProtocol.unregisterHandler(forHost: hostA)
+            MockSTTURLProtocol.unregisterHandler(forHost: hostB)
+        }
+        let seenHeaders = NSLock()
+        var authSentToA: String?
+        var authSentToB: String?
+        MockSTTURLProtocol.registerHandler(forHost: hostA) { req in
+            seenHeaders.withLock { authSentToA = req.value(forHTTPHeaderField: "Authorization") }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"data":[{"id":"m-a"}]}"#.utf8))
+        }
+        MockSTTURLProtocol.registerHandler(forHost: hostB) { req in
+            seenHeaders.withLock { authSentToB = req.value(forHTTPHeaderField: "Authorization") }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"data":[{"id":"m-b"}]}"#.utf8))
+        }
+        let session = makeMockSession()
+        let urlA = try #require(URL(string: "http://\(hostA)"))
+        let urlB = try #require(URL(string: "http://\(hostB)"))
+        try switchStore.saveToken("fixture-provider-a", for: urlA)
+        switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: true, baseURLString: urlA.absoluteString, modelID: "m-a"))
+        _ = try await switchStore.buildClient(session: session).testConnection()
+        #expect(seenHeaders.withLock { authSentToA } == "Bearer fixture-provider-a")
+        // Switch baseURL to hostB without saving a token for hostB (nor enabling External STT requirement on Test Connection)
+        switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: false, baseURLString: urlB.absoluteString, modelID: "m-b"))
+        let connClientB = ExternalSTTClient(baseURL: urlB, modelID: "m-b", apiToken: try switchStore.loadToken(for: urlB), session: session)
+        _ = try await connClientB.testConnection()
+        #expect(seenHeaders.withLock { authSentToB } == nil)
+        switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: true, baseURLString: urlB.absoluteString, modelID: "m-b"))
+        _ = try await switchStore.buildClient(session: session).testConnection()
+        #expect(seenHeaders.withLock { authSentToB } == nil)
+
+        // Mid-run deletion must prevent ABComparisonRunner from resurrecting deleted ab_comparison_runs
+        struct DeletingDuringTranscribe: ChunkAudioTranscriber {
+            let db: RecordingDatabase
+            let flightID: UUID
+            func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
+                try db.deleteFlightData(flightID: flightID)
+                return [RawChunkTranscriptSegment(text: "Must not resurrect A/B row", confidence: 0.9, startOffset: 0.0, endOffset: 0.5)]
+            }
+        }
+        do {
+            _ = try await ABComparisonRunner.run(
+                flightID: flightID,
+                startedAt: t0,
+                fallbackAudioURL: nil,
+                trustedAudioRoot: dir,
+                pipelineKind: .externalSTT,
+                modelID: "stale-after-delete",
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                chunkTranscriber: DeletingDuringTranscribe(db: db, flightID: flightID),
+                diarizer: NoOpDiarizer(),
+                noisePreprocessor: passthroughNoise,
+                commitCriticalSection: allowCommit
+            )
+            Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision when flight is deleted mid-A/B-run")
+        } catch let error as RecordingDatabase.RecordingDatabaseError {
+            guard case .staleTranscriptRevision = error else {
+                Issue.record("Unexpected RecordingDatabaseError: \(error)")
+                return
+            }
+        }
         let remainingABRuns = try db.abComparisonRuns(forFlight: flightID)
         #expect(remainingABRuns.isEmpty)
     }

@@ -140,7 +140,7 @@ class ABEvalTests(unittest.TestCase):
             self.assertEqual(row["chunks"][0]["receipt_verified"], True)
 
     def test_live_mock_server_auth_and_retry(self) -> None:
-        state = _MockState(fail_first_503=True, expected_auth="Bearer secret-token-123")
+        state = _MockState(fail_first_503=True, expected_auth="Bearer mock-val-123")
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -151,7 +151,7 @@ class ABEvalTests(unittest.TestCase):
                 ref = tmp_path / "ref.txt"
                 ref.write_text("Climb and maintain 5000 squawk 1234", encoding="utf-8")
                 out_jsonl = tmp_path / "eval.jsonl"
-                os.environ["OPENEFB_TEST_STT_TOKEN"] = "secret-token-123"
+                os.environ["OPENEFB_TEST_STT_TOKEN"] = "mock-val-123"
                 try:
                     rc = ab_eval.main(
                         [

@@ -591,9 +591,22 @@ final class RecordingDatabase: @unchecked Sendable {
 
     // MARK: - A/B Comparison Run CRUD (Non-Destructive)
 
-    nonisolated func saveABComparisonRun(_ record: ABComparisonRunRecord) throws {
+    nonisolated func saveABComparisonRun(
+        _ record: ABComparisonRunRecord,
+        expectedTranscriptRevision: Int64? = nil
+    ) throws {
         try dbPool.write { db in
             try Task.checkCancellation()
+            if let expectedTranscriptRevision {
+                let actual = try Self.currentTranscriptRevision(in: db, flightID: record.flightID)
+                guard actual == expectedTranscriptRevision else {
+                    throw RecordingDatabaseError.staleTranscriptRevision(
+                        flightID: record.flightID,
+                        expected: expectedTranscriptRevision,
+                        actual: actual
+                    )
+                }
+            }
             try db.execute(
                 sql: "DELETE FROM ab_comparison_runs WHERE flightID = ? AND pipelineID = ?",
                 arguments: [record.flightID, record.pipelineID]

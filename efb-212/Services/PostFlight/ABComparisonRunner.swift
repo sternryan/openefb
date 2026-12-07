@@ -40,9 +40,12 @@ nonisolated enum ABComparisonRunner {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> ABComparisonRunRecord {
+        try Task.checkCancellation()
+        let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
         let resolvedStart = Date()
         let pipelineResult = try await PostFlightPipeline.runForFlight(
             flightID: flightID,
@@ -58,6 +61,7 @@ nonisolated enum ABComparisonRunner {
             diarizer: diarizer,
             noisePreprocessor: noisePreprocessor,
             persist: false,
+            expectedTranscriptRevision: resolvedRevision,
             commitCriticalSection: commitCriticalSection,
             onProgress: onProgress
         )
@@ -91,7 +95,10 @@ nonisolated enum ABComparisonRunner {
 
         try commitCriticalSection(flightID) {
             try Task.checkCancellation()
-            try recordingDB.saveABComparisonRun(record)
+            try recordingDB.saveABComparisonRun(
+                record,
+                expectedTranscriptRevision: resolvedRevision
+            )
         }
         return record
     }
