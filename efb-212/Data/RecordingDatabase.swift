@@ -523,7 +523,10 @@ final class RecordingDatabase: @unchecked Sendable {
 
     /// Fetch track points, transcripts, phase markers, and latest radio score within a single
     /// GRDB read snapshot so concurrent analysis runs cannot produce mixed transcript/score prompts.
-    nonisolated func flightSummarySnapshot(forFlight flightID: UUID) throws -> FlightSummarySnapshot {
+    nonisolated func flightSummarySnapshot(
+        forFlight flightID: UUID,
+        afterTranscriptRead: (@Sendable () throws -> Void)? = nil
+    ) throws -> FlightSummarySnapshot {
         try dbPool.read { db in
             let trackPoints = try TrackPointRecord
                 .filter(Column("flightID") == flightID)
@@ -533,6 +536,7 @@ final class RecordingDatabase: @unchecked Sendable {
                 .filter(Column("flightID") == flightID)
                 .order(Column("timestamp"))
                 .fetchAll(db)
+            try afterTranscriptRead?()
             let phaseMarkers = try PhaseMarkerRecord
                 .filter(Column("flightID") == flightID)
                 .order(Column("startTimestamp"))

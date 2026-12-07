@@ -37,9 +37,13 @@ struct FlightSummaryBuilder {
     static func buildPrompt(
         flightID: UUID,
         recordingDB: RecordingDatabase,
-        metadata: FlightMetadata
+        metadata: FlightMetadata,
+        afterTranscriptRead: (@Sendable () throws -> Void)? = nil
     ) throws -> String {
-        let snapshot = try recordingDB.flightSummarySnapshot(forFlight: flightID)
+        let snapshot = try recordingDB.flightSummarySnapshot(
+            forFlight: flightID,
+            afterTranscriptRead: afterTranscriptRead
+        )
 
         return buildPrompt(
             trackPoints: snapshot.trackPoints,

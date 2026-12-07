@@ -9,6 +9,53 @@
 import Foundation
 
 nonisolated struct CockpitSpeakerDetector: Sendable {
+    private static let requestingWordRegex = try! NSRegularExpression(
+        pattern: "\\brequesting\\b",
+        options: [.caseInsensitive]
+    )
+    private static let requestWordRegex = try! NSRegularExpression(
+        pattern: "\\brequest\\b",
+        options: [.caseInsensitive]
+    )
+    private static let requestNounPredecessors: Set<String> = [
+        "my", "your", "our", "his", "her", "their", "the", "a", "an",
+        "this", "that", "any", "no", "on", "per", "for", "upon", "with",
+        "regarding", "about", "copy", "have", "got", "received", "confirm", "verify"
+    ]
+    private static let requestNounFollowers: Set<String> = [
+        "is", "was", "approved", "denied", "unable", "received", "copied"
+    ]
+
+    private static func hasActiveRequestVerb(in lower: String) -> Bool {
+        let clauseBoundaries = CharacterSet(charactersIn: ",.;?!")
+        let fullNS = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        for match in requestWordRegex.matches(in: lower, options: [], range: fullNS) {
+            guard let swiftRange = Range(match.range, in: lower) else { continue }
+            let rawBefore = lower[..<swiftRange.lowerBound]
+            let beforeStart = rawBefore.rangeOfCharacter(from: clauseBoundaries, options: .backwards)?.upperBound
+                ?? rawBefore.startIndex
+            let beforeWords = rawBefore[beforeStart...]
+                .split { !$0.isLetter && !$0.isNumber }
+                .map { String($0) }
+            let prevWord = beforeWords.last
+
+            let rawAfter = lower[swiftRange.upperBound...]
+            let afterEnd = rawAfter.rangeOfCharacter(from: clauseBoundaries)?.lowerBound
+                ?? rawAfter.endIndex
+            let afterWords = rawAfter[..<afterEnd]
+                .split { !$0.isLetter && !$0.isNumber }
+                .map { String($0) }
+            let nextWord = afterWords.first
+
+            let precededByNounMarker = prevWord.map { requestNounPredecessors.contains($0) } ?? false
+            let followedByNounMarker = nextWord.map { requestNounFollowers.contains($0) } ?? false
+            if !precededByNounMarker && !followedByNounMarker {
+                return true
+            }
+        }
+        return false
+    }
+
     let confidenceThreshold: Float
 
     init(confidenceThreshold: Float = 0.45) {
@@ -83,8 +130,6 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
             ("can't", 0.55),
             ("will not", 0.55),
             ("won't", 0.55),
-            ("request", 0.7),
-            ("requesting", 0.75),
             ("with you", 0.8),
             ("looking for", 0.6),
             ("we have", 0.5),
@@ -102,10 +147,16 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         for (pattern, weight) in pilotPatterns where lower.contains(pattern) {
             pilotScore += weight
         }
+        let fullLowerNS = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        if Self.requestingWordRegex.firstMatch(in: lower, options: [], range: fullLowerNS) != nil {
+            pilotScore += 0.75
+        } else if Self.hasActiveRequestVerb(in: lower) {
+            pilotScore += 0.7
+        }
         // Pilot readbacks often start with a standard acknowledgment and repeat ATC clearance words.
         let trimmedLower = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPilotAckOpener = trimmedLower.range(
-            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't|request(?:ing)?)\\b",
+            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't|requesting|request(?!\\s+(?:is|was|approved|denied|unable)\\b))\\b",
             options: .regularExpression
         ) != nil
         if hasPilotAckOpener {
@@ -369,7 +420,7 @@ nonisolated struct SpeakerMapper: Sendable {
                 assignedRole = matchedDiarizationRole
             } else if !trimmed.isEmpty {
                 assignedRole = detector.detectSpeaker(text: seg.text)
-                if assignedRole == .atc,
+                if (assignedRole == .atc || assignedRole == .unknown),
                    previousRole == .atc,
                    let prevSeg = previousSegment,
                    Self.isLikelyVerbatimReadback(seg, following: prevSeg) {

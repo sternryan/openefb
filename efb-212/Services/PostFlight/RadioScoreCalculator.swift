@@ -149,7 +149,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let compoundRequestOpenerRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:request(?:ing)?|(?:can|could|may|should)\\s+(?:we|i)|(?:are|were)\\s+we|(?:am|was)\\s+i)\\b",
+            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:(?:(?:[a-z]+\\s+)?[a-z]{0,2}\\d[a-z0-9-]{0,6})\\s+)?(?:requesting|request(?!\\s+(?:is|was|approved|denied|unable)\\b)|(?:can|could|may|should)\\s+(?:we|i)|(?:are|were)\\s+we|(?:am|was)\\s+i)\\b",
             options: [.caseInsensitive]
         )
     }()
