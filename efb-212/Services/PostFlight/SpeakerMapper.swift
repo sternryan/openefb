@@ -377,14 +377,14 @@ nonisolated struct SpeakerMapper: Sendable {
 
     private static let spokenTypeCallsignRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:skyhawk|cessna|cherokee|piper|cirrus|bonanza|baron|mooney|beechcraft)\\s+n?(?=[0-9a-z]{2,5}\\b)([0-9][0-9]{0,4}[a-z]{0,2})\\b",
+            pattern: "\\b(?:skyhawk|cessna|cherokee|piper|cirrus|bonanza|baron|mooney|beechcraft)\\s+(n)?(?=[0-9a-z]{2,5}\\b)([0-9][0-9]{0,4}[a-z]{0,2})\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let airlineCallsignRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(united|delta|american|southwest|alaska|jetblue|skywest|speedbird|cactus|brickyard)\\s+(\\d{1,4}[a-z]?)\\b",
+            pattern: "\\b(united|delta|american|southwest|alaska|jetblue|skywest|speedbird|cactus|brickyard)\\s+(\\d{1,4}[a-z]?)\\b(?!\\.\\d)",
             options: [.caseInsensitive]
         )
     }()
@@ -405,8 +405,13 @@ nonisolated struct SpeakerMapper: Sendable {
             }
         }
         for match in spokenTypeCallsignRegex.matches(in: lower, options: [], range: fullNS) {
-            if let r = Range(match.range(at: 1), in: lower) {
-                result.insert(.gaType(String(lower[r])))
+            if let r = Range(match.range(at: 2), in: lower) {
+                let tail = String(lower[r])
+                if Range(match.range(at: 1), in: lower) != nil {
+                    result.insert(.gaFull(tail))
+                } else {
+                    result.insert(.gaType(tail))
+                }
             }
         }
         for match in airlineCallsignRegex.matches(in: lower, options: [], range: fullNS) {
@@ -414,6 +419,49 @@ nonisolated struct SpeakerMapper: Sendable {
                let numRange = Range(match.range(at: 2), in: lower) {
                 result.insert(.airline(String(lower[carrierRange]), String(lower[numRange])))
             }
+        }
+        return result
+    }
+
+    /// Replace recognized aircraft callsign spans with spaces of equal character length so
+    /// digits inside airline flight numbers or tail numbers cannot satisfy altitude/heading checks.
+    static func maskingCallsigns(in text: String) -> String {
+        let fullNS = NSRange(text.startIndex..<text.endIndex, in: text)
+        var ranges: [Range<String.Index>] = []
+        for regex in [usTailCallsignRegex, novemberCallsignRegex, spokenTypeCallsignRegex, airlineCallsignRegex] {
+            for match in regex.matches(in: text, options: [], range: fullNS) {
+                if let r = Range(match.range, in: text) {
+                    ranges.append(r)
+                }
+            }
+        }
+        guard !ranges.isEmpty else { return text }
+
+        let sorted = ranges.sorted { lhs, rhs in
+            lhs.lowerBound == rhs.lowerBound ? lhs.upperBound < rhs.upperBound : lhs.lowerBound < rhs.lowerBound
+        }
+        var merged: [Range<String.Index>] = []
+        for r in sorted {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+
+        var result = ""
+        result.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        for r in merged {
+            if cursor < r.lowerBound {
+                result.append(contentsOf: text[cursor..<r.lowerBound])
+            }
+            let spanLen = text.distance(from: r.lowerBound, to: r.upperBound)
+            result.append(String(repeating: " ", count: spanLen))
+            cursor = r.upperBound
+        }
+        if cursor < text.endIndex {
+            result.append(contentsOf: text[cursor..<text.endIndex])
         }
         return result
     }
@@ -501,8 +549,7 @@ nonisolated struct SpeakerMapper: Sendable {
 
         var mapped: [TranscriptSegmentRecord] = []
         mapped.reserveCapacity(segments.count)
-        var previousSegment: TranscriptSegmentRecord?
-        var previousRole: SpeakerRole?
+        var pendingATCSegment: TranscriptSegmentRecord?
 
         for seg in segments {
             var matchedDiarizationRole: SpeakerRole?
@@ -515,21 +562,35 @@ nonisolated struct SpeakerMapper: Sendable {
             var assignedRole: SpeakerRole
             if let matchedDiarizationRole {
                 assignedRole = matchedDiarizationRole
+                if !trimmed.isEmpty {
+                    if assignedRole == .atc {
+                        pendingATCSegment = seg
+                    } else if assignedRole == .pilot,
+                              let pending = pendingATCSegment,
+                              Self.hasConflictingExplicitCallsigns(atcText: pending.text, replyText: seg.text) {
+                        // Unrelated pilot turn leaves pending ATC clearance active for the addressed aircraft
+                    } else {
+                        pendingATCSegment = nil
+                    }
+                }
             } else if !trimmed.isEmpty {
                 assignedRole = detector.detectSpeaker(text: seg.text)
                 if (assignedRole == .atc || assignedRole == .unknown),
-                   previousRole == .atc,
-                   let prevSeg = previousSegment,
-                   Self.isLikelyVerbatimReadback(seg, following: prevSeg) {
+                   let pending = pendingATCSegment,
+                   Self.isLikelyVerbatimReadback(seg, following: pending) {
                     assignedRole = .pilot
+                    pendingATCSegment = nil
+                } else if assignedRole == .atc {
+                    pendingATCSegment = seg
+                } else if (assignedRole == .pilot || assignedRole == .unknown),
+                          let pending = pendingATCSegment,
+                          Self.hasConflictingExplicitCallsigns(atcText: pending.text, replyText: seg.text) {
+                    // Keep pending ATC clearance open across an explicitly unrelated aircraft's turn
+                } else {
+                    pendingATCSegment = nil
                 }
             } else {
                 assignedRole = .unknown
-            }
-
-            if !trimmed.isEmpty {
-                previousSegment = seg
-                previousRole = assignedRole
             }
 
             mapped.append(TranscriptSegmentRecord(

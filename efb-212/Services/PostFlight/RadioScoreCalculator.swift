@@ -1136,7 +1136,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }
 
     static func extractClearanceTokens(from rawText: String) -> [ClearanceToken] {
-        let text = resolveBareNumericCorrections(in: rawText)
+        let maskedRaw = SpeakerMapper.maskingCallsigns(in: rawText)
+        let text = resolveBareNumericCorrections(in: maskedRaw)
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var tokens: [ClearanceToken] = []
         for (kind, regex) in clearanceTokenRegexes {
@@ -1263,8 +1264,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
     /// Value-independent detection of clearance kinds mentioned in pilot/reply wording
     /// (including gerunds like `"maintaining 6000"` or wrong values) so speaker attribution does not depend on readback correctness.
     static func detectMentionedClearanceKinds(in rawText: String) -> Set<ClearanceToken.Kind> {
-        var kinds = Set(extractClearanceTokens(from: rawText).map(\.kind))
-        let text = resolveBareNumericCorrections(in: rawText)
+        let maskedRaw = SpeakerMapper.maskingCallsigns(in: rawText)
+        var kinds = Set(extractClearanceTokens(from: maskedRaw).map(\.kind))
+        let text = resolveBareNumericCorrections(in: maskedRaw)
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
 
         for match in pilotAltitudeMentionRegex.matches(in: text, options: [], range: range) {
@@ -1289,12 +1291,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }
 
     static func matchesReadback(_ token: ClearanceToken, inRawReply rawReply: String) -> Bool {
-        let resolved = resolveBareNumericCorrections(in: rawReply)
+        let maskedRaw = SpeakerMapper.maskingCallsigns(in: rawReply)
+        let resolved = resolveBareNumericCorrections(in: maskedRaw)
         let normalized = normalizeForClearanceMatch(resolved)
         return matchesReadback(token, in: normalized)
     }
 
     static func matchesReadback(_ token: ClearanceToken, in normalizedReply: String) -> Bool {
+        let normalizedReply = SpeakerMapper.maskingCallsigns(in: normalizedReply)
         let escaped = NSRegularExpression.escapedPattern(for: token.value)
         let pattern: String
         switch token.kind {
@@ -1447,8 +1451,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
 
             guard let pilotSeg = matchedPilot else { continue }
+            let maskedPilotText = SpeakerMapper.maskingCallsigns(in: pilotSeg.text)
             let normalizedReply = Self.resolveBareNumericCorrections(
-                in: Self.normalizeForClearanceMatch(pilotSeg.text)
+                in: Self.normalizeForClearanceMatch(maskedPilotText)
             )
             let hitCount = expectedTokens.filter { Self.matchesReadback($0, in: normalizedReply) }.count
             pairScores.append((Double(hitCount) / Double(expectedTokens.count)) * 100.0)
@@ -1465,11 +1470,19 @@ nonisolated struct RadioScoreCalculator: Sendable {
         var latencies: [Double] = []
         for i in 0..<(usable.count - 1) {
             let atcSeg = usable[i]
-            let replySeg = usable[i + 1]
-            guard speaker(of: atcSeg) == .atc && speaker(of: replySeg) == .pilot else { continue }
-            let latency = replySeg.audioStartTime - atcSeg.audioEndTime
-            if Self.plausibleReplyWindow.contains(latency) {
-                latencies.append(latency)
+            guard speaker(of: atcSeg) == .atc else { continue }
+            for j in (i + 1)..<usable.count {
+                let candidate = usable[j]
+                guard speaker(of: candidate) == .pilot else { break }
+                let latency = candidate.audioStartTime - atcSeg.audioEndTime
+                if latency > Self.plausibleReplyWindow.upperBound { break }
+                if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
+                    continue
+                }
+                if Self.plausibleReplyWindow.contains(latency) {
+                    latencies.append(latency)
+                }
+                break
             }
         }
 
