@@ -39,17 +39,14 @@ struct FlightSummaryBuilder {
         recordingDB: RecordingDatabase,
         metadata: FlightMetadata
     ) throws -> String {
-        let phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
-        let trackPoints = try recordingDB.trackPoints(forFlight: flightID)
-        let transcripts = try recordingDB.transcriptSegments(forFlight: flightID)
-        let radioScore = try? recordingDB.radioScores(forFlight: flightID).first
+        let snapshot = try recordingDB.flightSummarySnapshot(forFlight: flightID)
 
         return buildPrompt(
-            trackPoints: trackPoints,
-            transcriptSegments: transcripts,
-            phaseMarkers: phaseMarkers,
+            trackPoints: snapshot.trackPoints,
+            transcriptSegments: snapshot.transcriptSegments,
+            phaseMarkers: snapshot.phaseMarkers,
             metadata: metadata,
-            radioScore: radioScore
+            radioScore: snapshot.radioScore
         )
     }
 

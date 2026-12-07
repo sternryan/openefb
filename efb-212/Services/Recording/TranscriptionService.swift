@@ -175,6 +175,10 @@ nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendab
                 consumer.resume(returning: nil)
             }
         }
+
+        func hasDrainedAfterFinish() -> Bool {
+            isFinished && !isAborted && queue.isEmpty && waitingProducers.isEmpty
+        }
     }
 
     private let storage: Storage
@@ -211,6 +215,10 @@ nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendab
     func abort() async {
         await storage.abort()
     }
+
+    func hasDrainedAfterFinish() async -> Bool {
+        await storage.hasDrainedAfterFinish()
+    }
 }
 
 nonisolated enum AudioBatchTranscriptionError: Error, LocalizedError, Equatable, Sendable {
@@ -218,6 +226,7 @@ nonisolated enum AudioBatchTranscriptionError: Error, LocalizedError, Equatable,
     case converterInitializationFailed(String)
     case audioConversionFailed(String)
     case audioReadFailed(String)
+    case incompleteAnalysis(String)
 
     var errorDescription: String? {
         switch self {
@@ -229,6 +238,8 @@ nonisolated enum AudioBatchTranscriptionError: Error, LocalizedError, Equatable,
             return "Audio format conversion failed: \(detail)"
         case .audioReadFailed(let detail):
             return "Failed to read audio samples: \(detail)"
+        case .incompleteAnalysis(let detail):
+            return "Speech analyzer stopped before consuming all audio input: \(detail)"
         }
     }
 }
@@ -378,7 +389,18 @@ nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
         return try await withTaskCancellationHandler {
             do {
                 try await analyzerTask.value
+                try Task.checkCancellation()
+                let drained = await channel.hasDrainedAfterFinish()
+                if !drained {
+                    await channel.abort()
+                    try await feeder.value
+                    try Task.checkCancellation()
+                    throw AudioBatchTranscriptionError.incompleteAnalysis(
+                        "Consumer returned before end of audio stream."
+                    )
+                }
                 try await feeder.value
+                try Task.checkCancellation()
                 try await finalize()
                 return try await collector.value
             } catch {
@@ -970,6 +992,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             onProgress?(Double(idx + 1) / Double(max(1, chunks.count)))
         }
 
+        try Task.checkCancellation()
         if persist {
             try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: allSegments)
         }
@@ -987,8 +1010,10 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         persist: Bool = true
     ) async throws -> [TranscriptSegmentRecord] {
+        try Task.checkCancellation()
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
         let raw = try await transcriber.transcribeChunk(at: audioURL, locale: locale)
+        try Task.checkCancellation()
         let segments = buildNormalizedSegments(
             rawSegments: raw,
             flightID: flightID,
@@ -996,6 +1021,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             flightStartedAt: startedAt,
             phaseMarkers: phaseMarkers
         )
+        try Task.checkCancellation()
         if persist {
             try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: segments)
         }

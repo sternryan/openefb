@@ -158,17 +158,84 @@ nonisolated struct SpeakerMapper: Sendable {
         self.detector = detector
     }
 
+    /// Compute the union duration of one speaker's diarization intervals clipped to [windowStart, windowEnd]
+    /// so overlapping diarization segments for the same speaker are never double-counted.
+    private static func clippedUnionDuration(
+        intervals: [(start: Double, end: Double)],
+        within windowStart: Double,
+        and windowEnd: Double
+    ) -> Double {
+        guard windowEnd > windowStart else { return 0 }
+        let clipped = intervals.compactMap { interval -> (start: Double, end: Double)? in
+            let s = max(windowStart, interval.start)
+            let e = min(windowEnd, interval.end)
+            return e > s ? (s, e) : nil
+        }
+        guard !clipped.isEmpty else { return 0 }
+
+        let sorted = clipped.sorted { lhs, rhs in
+            lhs.start == rhs.start ? lhs.end < rhs.end : lhs.start < rhs.start
+        }
+        var total = 0.0
+        var curStart = sorted[0].start
+        var curEnd = sorted[0].end
+        for interval in sorted.dropFirst() {
+            if interval.start <= curEnd {
+                curEnd = max(curEnd, interval.end)
+            } else {
+                total += curEnd - curStart
+                curStart = interval.start
+                curEnd = interval.end
+            }
+        }
+        total += curEnd - curStart
+        return total
+    }
+
+    private static func intervalsGroupedBySpeaker(
+        from diarizationSegments: [DiarizationSegment]
+    ) -> [Int: [(start: Double, end: Double)]] {
+        var grouped: [Int: [(start: Double, end: Double)]] = [:]
+        for diar in diarizationSegments {
+            grouped[diar.speakerID, default: []].append((start: diar.startTime, end: diar.endTime))
+        }
+        return grouped
+    }
+
+    /// Select the single primary overlap winner for `segment` (ties broken deterministically by lowest speakerID).
+    private static func primarySpeakerID(
+        for segment: TranscriptSegmentRecord,
+        intervalsBySpeaker: [Int: [(start: Double, end: Double)]]
+    ) -> Int? {
+        var bestSpeakerID: Int?
+        var bestOverlap = 0.0
+        for (speakerID, intervals) in intervalsBySpeaker {
+            let unionDuration = clippedUnionDuration(
+                intervals: intervals,
+                within: segment.audioStartTime,
+                and: segment.audioEndTime
+            )
+            guard unionDuration > 0 else { continue }
+            if unionDuration > bestOverlap || (unionDuration == bestOverlap && (bestSpeakerID == nil || speakerID < bestSpeakerID!)) {
+                bestOverlap = unionDuration
+                bestSpeakerID = speakerID
+            }
+        }
+        return bestSpeakerID
+    }
+
     /// Deterministically map numeric diarization speaker IDs onto domain SpeakerRole values.
-    /// Role collisions pick the speaker with the most text (tie broken cleanly by lowest speakerID).
+    /// Role evidence is gathered strictly from each transcript's primary overlap winner so
+    /// evidence gathering and final role application always agree.
     func mapSpeakers(
         diarizationSegments: [DiarizationSegment],
         transcriptSegments: [TranscriptSegmentRecord]
     ) -> [Int: SpeakerRole] {
-        let speakerIDs = Set(diarizationSegments.map(\.speakerID))
+        let intervalsBySpeaker = Self.intervalsGroupedBySpeaker(from: diarizationSegments)
         var speakerTexts: [Int: [String]] = [:]
         var speakerTextLengths: [Int: Int] = [:]
 
-        for speakerID in speakerIDs {
+        for speakerID in intervalsBySpeaker.keys {
             speakerTexts[speakerID] = []
             speakerTextLengths[speakerID] = 0
         }
@@ -178,15 +245,9 @@ nonisolated struct SpeakerMapper: Sendable {
             return !trimmed.isEmpty && !$0.text.hasPrefix("[INTERRUPTION:")
         }
 
-        var seenBySpeaker: [Int: Set<UUID>] = [:]
-        for diar in diarizationSegments {
-            let matching = usableTranscripts.filter { ts in
-                ts.audioStartTime < diar.endTime && ts.audioEndTime > diar.startTime
-            }
-            for ts in matching {
-                if seenBySpeaker[diar.speakerID, default: []].insert(ts.id).inserted {
-                    speakerTexts[diar.speakerID, default: []].append(ts.text)
-                }
+        for ts in usableTranscripts {
+            if let winner = Self.primarySpeakerID(for: ts, intervalsBySpeaker: intervalsBySpeaker) {
+                speakerTexts[winner, default: []].append(ts.text)
             }
         }
 
@@ -227,38 +288,26 @@ nonisolated struct SpeakerMapper: Sendable {
         return finalMapping
     }
 
-    /// Annotate transcript segments with resolved speaker roles using diarization overlap when present
-    /// or direct text classification on fallback.
+    /// Annotate transcript segments with resolved speaker roles using the same primary overlap winner
+    /// as role mapping, or direct text classification on fallback / non-overlapping segments.
     func applySpeakerMapping(
         segments: [TranscriptSegmentRecord],
         diarization: DiarizationResult
     ) -> [TranscriptSegmentRecord] {
         let canUseDiarization = !diarization.usedFallback && !diarization.segments.isEmpty
+        let intervalsBySpeaker = canUseDiarization
+            ? Self.intervalsGroupedBySpeaker(from: diarization.segments)
+            : [:]
         let speakerMap = canUseDiarization
             ? mapSpeakers(diarizationSegments: diarization.segments, transcriptSegments: segments)
             : [:]
 
         return segments.map { seg in
             var matchedDiarizationRole: SpeakerRole?
-            if canUseDiarization {
-                var overlapBySpeaker: [Int: Double] = [:]
-                for diar in diarization.segments {
-                    let overlap = min(seg.audioEndTime, diar.endTime) - max(seg.audioStartTime, diar.startTime)
-                    if overlap > 0 {
-                        overlapBySpeaker[diar.speakerID, default: 0] += overlap
-                    }
-                }
-                var bestOverlap: Double = 0
-                var bestSpeakerID: Int?
-                for (speakerID, totalOverlap) in overlapBySpeaker {
-                    if totalOverlap > bestOverlap || (totalOverlap == bestOverlap && (bestSpeakerID == nil || speakerID < bestSpeakerID!)) {
-                        bestOverlap = totalOverlap
-                        bestSpeakerID = speakerID
-                    }
-                }
-                if let bestSpeakerID, let role = speakerMap[bestSpeakerID] {
-                    matchedDiarizationRole = role
-                }
+            if canUseDiarization,
+               let bestSpeakerID = Self.primarySpeakerID(for: seg, intervalsBySpeaker: intervalsBySpeaker),
+               let role = speakerMap[bestSpeakerID] {
+                matchedDiarizationRole = role
             }
             let assignedRole: SpeakerRole
             if let matchedDiarizationRole {

@@ -451,6 +451,42 @@ final class RecordingDatabase: @unchecked Sendable {
         }
     }
 
+    nonisolated struct FlightSummarySnapshot: Sendable {
+        let trackPoints: [TrackPointRecord]
+        let transcriptSegments: [TranscriptSegmentRecord]
+        let phaseMarkers: [PhaseMarkerRecord]
+        let radioScore: RadioScoreRecord?
+    }
+
+    /// Fetch track points, transcripts, phase markers, and latest radio score within a single
+    /// GRDB read snapshot so concurrent analysis runs cannot produce mixed transcript/score prompts.
+    nonisolated func flightSummarySnapshot(forFlight flightID: UUID) throws -> FlightSummarySnapshot {
+        try dbPool.read { db in
+            let trackPoints = try TrackPointRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("timestamp"))
+                .fetchAll(db)
+            let transcriptSegments = try TranscriptSegmentRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("timestamp"))
+                .fetchAll(db)
+            let phaseMarkers = try PhaseMarkerRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("startTimestamp"))
+                .fetchAll(db)
+            let radioScore = try RadioScoreRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("createdAt").desc)
+                .fetchOne(db)
+            return FlightSummarySnapshot(
+                trackPoints: trackPoints,
+                transcriptSegments: transcriptSegments,
+                phaseMarkers: phaseMarkers,
+                radioScore: radioScore
+            )
+        }
+    }
+
     // MARK: - Phase Marker CRUD
 
     /// Insert a new phase marker when a flight phase transition occurs.

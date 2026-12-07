@@ -81,16 +81,29 @@ nonisolated enum PostFlightPipeline {
 
         let decoder = JSONDecoder()
         let sortedDirs = dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var firstIndeterminateFailure: (url: URL, reason: String)?
         for dir in sortedDirs {
             let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
 
             let manifestURL = dir.appendingPathComponent("manifest.json")
-            guard fm.fileExists(atPath: manifestURL.path),
-                  let manifestData = try? Data(contentsOf: manifestURL),
-                  let manifest = try? decoder.decode(BundleManifestV1.self, from: manifestData),
-                  manifest.sealed,
-                  manifest.flightID == flightID else {
+            guard fm.fileExists(atPath: manifestURL.path) else { continue }
+
+            let manifest: BundleManifestV1
+            do {
+                let manifestData = try Data(contentsOf: manifestURL)
+                manifest = try decoder.decode(BundleManifestV1.self, from: manifestData)
+            } catch {
+                if firstIndeterminateFailure == nil {
+                    firstIndeterminateFailure = (
+                        url: dir,
+                        reason: "Damaged or unreadable manifest in \(dir.lastPathComponent): \(error.localizedDescription)"
+                    )
+                }
+                continue
+            }
+
+            guard manifest.sealed, manifest.flightID == flightID else {
                 continue
             }
 
@@ -100,6 +113,9 @@ nonisolated enum PostFlightPipeline {
             } catch {
                 return .verificationFailed(bundleURL: dir, reason: error.localizedDescription)
             }
+        }
+        if let indeterminate = firstIndeterminateFailure {
+            return .verificationFailed(bundleURL: indeterminate.url, reason: indeterminate.reason)
         }
         return .notFound
     }

@@ -39,11 +39,39 @@ nonisolated struct RadioScoreCalculator: Sendable {
             "\\bheading\\s+\\d{3}\\b",
             "\\bflight\\s+level\\b",
             "\\b\\d{1,2},?\\d{3}'?\\s*(feet|ft)?\\b",
-            "\\b1(?:1[89]|2\\d|3[0-6])\\.\\d{1,3}\\b",
             "\\b(wilco|roger|unable|affirm|negative|say again)\\b",
         ]
         return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
     }()
+
+    private static let candidateFrequencyRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "(?<![0-9a-z.])(\\d{3}\\.\\d{1,3})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+    }()
+
+    /// Parse a VHF airband voice communication frequency token into integer kHz (118.000...136.975 MHz).
+    static func parseVHFComFrequencyKHz(_ token: String) -> Int? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[0].count == 3,
+              (1...3).contains(parts[1].count),
+              let whole = Int(parts[0]),
+              let rawFrac = Int(parts[1].padding(toLength: 3, withPad: "0", startingAt: 0)) else {
+            return nil
+        }
+        let khz = whole * 1000 + rawFrac
+        return (118_000...136_975).contains(khz) ? khz : nil
+    }
+
+    static func extractVHFComFrequenciesKHz(from text: String) -> [Int] {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return candidateFrequencyRegex.matches(in: text, options: [], range: range).compactMap { match in
+            guard match.numberOfRanges >= 2,
+                  let swiftRange = Range(match.range(at: 1), in: text) else {
+                return nil
+            }
+            return parseVHFComFrequencyKHz(String(text[swiftRange]))
+        }
+    }
 
     private static let informalPatterns: [NSRegularExpression] = {
         let patterns = [
@@ -80,7 +108,6 @@ nonisolated struct RadioScoreCalculator: Sendable {
             (.runway, "\\brunway\\s+(\\d{1,2}[LCR]?)\\b"),
             (.heading, "\\bheading\\s+(\\d{3})\\b"),
             (.squawk, "\\bsquawk\\s+(\\d{4})\\b"),
-            (.frequency, "\\b(1(?:1[89]|2\\d|3[0-6])\\.\\d{1,3})\\b"),
             (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight level \\d{3})\\b"),
         ]
         return defs.compactMap { kind, pat in
@@ -170,6 +197,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             for regex in Self.standardPhraseologyPatterns {
                 bonus += Double(regex.numberOfMatches(in: text, options: [], range: range)) * 5.0
             }
+            bonus += Double(Self.extractVHFComFrequenciesKHz(from: text).count) * 5.0
             segScore += min(bonus, 40.0)
 
             for regex in Self.informalPatterns {
@@ -203,6 +231,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 }
             }
         }
+        for khz in extractVHFComFrequenciesKHz(from: text) {
+            tokens.append(ClearanceToken(kind: .frequency, value: String(khz)))
+        }
         return tokens
     }
 
@@ -217,7 +248,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
         case .squawk:
             pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z])"
         case .frequency:
-            pattern = "(?<![0-9a-z.])\(escaped)(?![0-9a-z]|\\.\\d)"
+            guard let expectedKHz = Int(token.value) else { return false }
+            return extractVHFComFrequenciesKHz(from: normalizedReply).contains(expectedKHz)
         case .altitude:
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
