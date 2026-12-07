@@ -97,6 +97,7 @@ final class ReplayViewModel {
         storedPath: String?,
         recordingsRoot: URL? = nil,
         appSupportRoot: URL? = nil,
+        stagingParentDirectory: URL? = nil,
         onBlockCopied: (@Sendable (Int) throws -> Void)? = nil
     ) throws -> StagedAudioFile? {
         guard let storedPath, !storedPath.isEmpty else {
@@ -114,6 +115,7 @@ final class ReplayViewModel {
                 from: resolved.candidateURL,
                 trustedRoot: resolved.rawRecordingsRoot,
                 fileNamePrefix: "replay-audio",
+                stagingParentDirectory: stagingParentDirectory,
                 onBlockCopied: onBlockCopied
             )
         } catch FlightBundleError.audioFileNotFound {

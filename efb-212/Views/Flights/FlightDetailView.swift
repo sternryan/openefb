@@ -283,9 +283,27 @@ struct FlightDetailView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary))
     }
 
+    @MainActor
+    static func reconcilePersistedFlightMetadata(
+        for flightRecord: SchemaV1.FlightRecord,
+        recordingDB: RecordingDatabase,
+        modelContext: ModelContext? = nil
+    ) -> RadioScoreRecord? {
+        if let segments = try? recordingDB.transcriptSegments(forFlight: flightRecord.id),
+           flightRecord.transcriptSegmentCount != segments.count {
+            flightRecord.transcriptSegmentCount = segments.count
+            try? modelContext?.save()
+        }
+        return try? recordingDB.radioScores(forFlight: flightRecord.id).first
+    }
+
     private func loadSavedRadioScore() {
         guard let db = appState.getOrCreateRecordingDatabase() else { return }
-        radioScore = try? db.radioScores(forFlight: flightRecord.id).first
+        radioScore = Self.reconcilePersistedFlightMetadata(
+            for: flightRecord,
+            recordingDB: db,
+            modelContext: modelContext
+        )
     }
 
     private func runOnDevicePostFlightAnalysis() async {
@@ -322,18 +340,20 @@ struct FlightDetailView: View {
                 }
             )
 
-            guard !Task.isCancelled && !appState.isFlightQuarantined(flightRecord.id) else {
-                if appState.isFlightQuarantined(flightRecord.id) {
-                    analysisError = "Analysis cancelled because recovery quarantine became active."
-                }
-                return
-            }
+            // PostFlightPipeline.runForFlight already committed the replacement transcript to GRDB;
+            // persist the matching SwiftData segment count even if the user navigated away right after commit.
             flightRecord.transcriptSegmentCount = result.persistedSegmentCount
             var metadataSaveWarning: String?
             do {
                 try modelContext.save()
             } catch {
                 metadataSaveWarning = "Flight summary metadata update failed: \(error.localizedDescription)"
+            }
+            guard !Task.isCancelled && !appState.isFlightQuarantined(flightRecord.id) else {
+                if appState.isFlightQuarantined(flightRecord.id) {
+                    analysisError = "Analysis cancelled because recovery quarantine became active."
+                }
+                return
             }
             radioScore = result.radioScoreRecord
             if result.usedDiarizationFallback {

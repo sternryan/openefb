@@ -951,6 +951,7 @@ nonisolated struct FlightBundleReader: Sendable {
         from sourceURL: URL,
         trustedRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
         fileNamePrefix: String = "standalone-source",
+        stagingParentDirectory: URL? = nil,
         onBlockCopied: (@Sendable (Int) throws -> Void)? = nil
     ) throws -> StagedAudioFile {
         let cleanPrefix = fileNamePrefix.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
@@ -968,7 +969,8 @@ nonisolated struct FlightBundleReader: Sendable {
         defer { try? reader.close() }
 
         let fm = FileManager.default
-        let stagingRootURL = fm.temporaryDirectory.appendingPathComponent("openefb-staged-audio-\(UUID().uuidString)", isDirectory: true)
+        let stagingParent = stagingParentDirectory ?? fm.temporaryDirectory
+        let stagingRootURL = stagingParent.appendingPathComponent("openefb-staged-audio-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingRootURL, withIntermediateDirectories: true)
 
         do {

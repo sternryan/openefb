@@ -263,19 +263,43 @@ nonisolated struct RadioScoreCalculator: Sendable {
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
+        var numberPart = collapsed
+        var side = ""
         if collapsed.hasSuffix(" left") {
-            return String(collapsed.dropLast(" left".count)) + "l"
+            numberPart = String(collapsed.dropLast(" left".count))
+            side = "l"
+        } else if collapsed.hasSuffix(" right") {
+            numberPart = String(collapsed.dropLast(" right".count))
+            side = "r"
+        } else if collapsed.hasSuffix(" center") {
+            numberPart = String(collapsed.dropLast(" center".count))
+            side = "c"
+        } else if collapsed.hasSuffix(" centre") {
+            numberPart = String(collapsed.dropLast(" centre".count))
+            side = "c"
+        } else if collapsed.hasSuffix(" l") {
+            numberPart = String(collapsed.dropLast(" l".count))
+            side = "l"
+        } else if collapsed.hasSuffix(" r") {
+            numberPart = String(collapsed.dropLast(" r".count))
+            side = "r"
+        } else if collapsed.hasSuffix(" c") {
+            numberPart = String(collapsed.dropLast(" c".count))
+            side = "c"
+        } else if collapsed.count > 1,
+                  let lastChar = collapsed.last,
+                  lastChar == "l" || lastChar == "r" || lastChar == "c" {
+            let prefix = String(collapsed.dropLast())
+            if prefix.allSatisfy(\.isNumber) {
+                numberPart = prefix
+                side = String(lastChar)
+            }
         }
-        if collapsed.hasSuffix(" right") {
-            return String(collapsed.dropLast(" right".count)) + "r"
+        let trimmedNum = numberPart.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNum.isEmpty, trimmedNum.allSatisfy(\.isNumber), let canonicalNum = Int(trimmedNum) {
+            return "\(canonicalNum)\(side)"
         }
-        if collapsed.hasSuffix(" center") {
-            return String(collapsed.dropLast(" center".count)) + "c"
-        }
-        if collapsed.hasSuffix(" centre") {
-            return String(collapsed.dropLast(" centre".count)) + "c"
-        }
-        return collapsed
+        return numberPart + side
     }
 
     private static func extractRunwayMentions(

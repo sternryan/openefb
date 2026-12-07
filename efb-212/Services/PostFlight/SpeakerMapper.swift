@@ -355,12 +355,61 @@ nonisolated struct SpeakerMapper: Sendable {
         return finalMapping
     }
 
+    private static let usTailCallsignRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\bn(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let spokenPrefixCallsignRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:november|skyhawk|cessna|cherokee|piper|cirrus|bonanza|baron|mooney|beechcraft)\\s+n?(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let airlineCallsignRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(united|delta|american|southwest|alaska|jetblue|skywest|speedbird|cactus|brickyard)\\s+(\\d{1,4}[a-z]?)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+    private static func extractNormalizedCallsigns(in text: String) -> Set<String> {
+        let lower = text.lowercased()
+        let fullNS = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        var result = Set<String>()
+
+        for match in usTailCallsignRegex.matches(in: lower, options: [], range: fullNS) {
+            if let r = Range(match.range(at: 1), in: lower) {
+                result.insert("ga:\(lower[r])")
+            }
+        }
+        for match in spokenPrefixCallsignRegex.matches(in: lower, options: [], range: fullNS) {
+            if let r = Range(match.range(at: 1), in: lower) {
+                result.insert("ga:\(lower[r])")
+            }
+        }
+        for match in airlineCallsignRegex.matches(in: lower, options: [], range: fullNS) {
+            if let carrierRange = Range(match.range(at: 1), in: lower),
+               let numRange = Range(match.range(at: 2), in: lower) {
+                result.insert("airline:\(lower[carrierRange]):\(lower[numRange])")
+            }
+        }
+        return result
+    }
+
     private static func isLikelyVerbatimReadback(
         _ segment: TranscriptSegmentRecord,
         following previous: TranscriptSegmentRecord
     ) -> Bool {
         let gap = segment.audioStartTime - previous.audioEndTime
         guard gap >= -0.5, gap <= RadioScoreCalculator.readbackSearchWindowSeconds else {
+            return false
+        }
+        let prevCallsigns = extractNormalizedCallsigns(in: previous.text)
+        let curCallsigns = extractNormalizedCallsigns(in: segment.text)
+        if !prevCallsigns.isEmpty, !curCallsigns.isEmpty, prevCallsigns.isDisjoint(with: curCallsigns) {
             return false
         }
         let lower = segment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
