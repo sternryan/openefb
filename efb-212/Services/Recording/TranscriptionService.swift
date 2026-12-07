@@ -49,6 +49,7 @@ nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendab
 
     private actor Storage {
         private let capacity: Int
+        private let onProducerBlocked: (@Sendable () -> Void)?
         private var queue: [Element] = []
         private var waitingProducers: [(id: UUID, element: Element, continuation: CheckedContinuation<Bool, Never>)] = []
         private var cancelledProducerIDs: Set<UUID> = []
@@ -56,8 +57,9 @@ nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendab
         private var isFinished = false
         private var isAborted = false
 
-        init(capacity: Int) {
+        init(capacity: Int, onProducerBlocked: (@Sendable () -> Void)? = nil) {
             self.capacity = Swift.max(1, capacity)
+            self.onProducerBlocked = onProducerBlocked
         }
 
         func enqueue(_ element: Element, id: UUID, continuation: CheckedContinuation<Bool, Never>) {
@@ -77,6 +79,7 @@ nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendab
                 return
             }
             waitingProducers.append((id: id, element: element, continuation: continuation))
+            onProducerBlocked?()
         }
 
         func cancelProducer(id: UUID) {
@@ -183,8 +186,8 @@ nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendab
 
     private let storage: Storage
 
-    init(capacity: Int = 4) {
-        self.storage = Storage(capacity: capacity)
+    init(capacity: Int = 4, onProducerBlocked: (@Sendable () -> Void)? = nil) {
+        self.storage = Storage(capacity: capacity, onProducerBlocked: onProducerBlocked)
     }
 
     func makeAsyncIterator() -> AsyncIterator {
@@ -355,13 +358,17 @@ nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
 
     static func runStreamingAnalysis(
         maxBufferedChunks: Int = 4,
+        onProducerBlocked: (@Sendable () -> Void)? = nil,
         feed: @escaping @Sendable (BoundedAsyncChannel<AnalyzerInput>) async throws -> Void,
         analyze: @escaping @Sendable (BoundedAsyncChannel<AnalyzerInput>) async throws -> Void,
         finalize: @escaping @Sendable () async throws -> Void,
         cancelAnalyzer: @escaping @Sendable () async -> Void,
         collect: @escaping @Sendable () async throws -> [RawChunkTranscriptSegment]
     ) async throws -> [RawChunkTranscriptSegment] {
-        let channel = BoundedAsyncChannel<AnalyzerInput>(capacity: maxBufferedChunks)
+        let channel = BoundedAsyncChannel<AnalyzerInput>(
+            capacity: maxBufferedChunks,
+            onProducerBlocked: onProducerBlocked
+        )
         let collector = Task<[RawChunkTranscriptSegment], Error> {
             try await collect()
         }

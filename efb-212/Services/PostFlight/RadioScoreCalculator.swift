@@ -48,6 +48,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
         try! NSRegularExpression(pattern: "(?<![0-9a-z.])(\\d{3}\\.\\d{1,3})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
 
+    private static let decimalTokenRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "(?<![0-9a-z])\\d+(?:\\.\\d+)+(?![0-9a-z])", options: [.caseInsensitive])
+    }()
+
     /// Parse a VHF airband voice communication frequency token into integer kHz (118.000...136.975 MHz).
     static func parseVHFComFrequencyKHz(_ token: String) -> Int? {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
@@ -192,12 +196,20 @@ nonisolated struct RadioScoreCalculator: Sendable {
             var segScore = 50.0
             let text = segment.text
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            let validFreqCount = Self.extractVHFComFrequenciesKHz(from: text).count
+            let textWithoutDecimals = Self.decimalTokenRegex.stringByReplacingMatches(
+                in: text,
+                options: [],
+                range: range,
+                withTemplate: " "
+            )
+            let cleanedRange = NSRange(textWithoutDecimals.startIndex..<textWithoutDecimals.endIndex, in: textWithoutDecimals)
 
             var bonus = 0.0
             for regex in Self.standardPhraseologyPatterns {
-                bonus += Double(regex.numberOfMatches(in: text, options: [], range: range)) * 5.0
+                bonus += Double(regex.numberOfMatches(in: textWithoutDecimals, options: [], range: cleanedRange)) * 5.0
             }
-            bonus += Double(Self.extractVHFComFrequenciesKHz(from: text).count) * 5.0
+            bonus += Double(validFreqCount) * 5.0
             segScore += min(bonus, 40.0)
 
             for regex in Self.informalPatterns {
@@ -242,11 +254,11 @@ nonisolated struct RadioScoreCalculator: Sendable {
         let pattern: String
         switch token.kind {
         case .runway:
-            pattern = "\\b(?:runway|rwy|hold\\s+short(?:\\s+of)?(?:\\s+runway)?|cleared\\s+(?:for\\s+takeoff|to\\s+land)(?:\\s+runway)?)\\s+\(escaped)(?![0-9a-z])"
+            pattern = "\\b(?:runway|rwy|hold\\s+short(?:\\s+of)?(?:\\s+runway)?|cleared\\s+(?:for\\s+takeoff|to\\s+land)(?:\\s+runway)?)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
         case .heading:
-            pattern = "\\b(?:heading|hdg|fly|turn\\s+(?:left|right)(?:\\s+heading)?)\\s+\(escaped)(?![0-9a-z])"
+            pattern = "\\b(?:heading|hdg|fly|turn\\s+(?:left|right)(?:\\s+heading)?)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
         case .squawk:
-            pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z])"
+            pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
         case .frequency:
             guard let expectedKHz = Int(token.value) else { return false }
             return extractVHFComFrequenciesKHz(from: normalizedReply).contains(expectedKHz)
@@ -254,9 +266,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
                 let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
-                pattern = "\\b(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z])"
+                pattern = "\\b(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d)"
             } else {
-                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:and\\s+maintain\\s+)?\(escaped)(?![0-9a-z])|(?<![0-9a-z])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z])\(escaped)(?![0-9a-z]))"
+                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:and\\s+maintain\\s+)?\(escaped)(?![0-9a-z]|\\.\\d)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z.])\(escaped)(?![0-9a-z]|\\.\\d))"
             }
         }
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {

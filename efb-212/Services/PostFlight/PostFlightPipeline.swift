@@ -49,6 +49,21 @@ nonisolated enum PostFlightPipeline {
 
     /// Locate a sealed Capture Bundle v1 directory matching `flightID` under `bundlesDirectory`,
     /// distinguishing missing bundles from unreadable directories or tampered/unreadable bundles.
+    private static func containsBundleArtifacts(in directory: URL) -> Bool {
+        let artifactNames: Set<String> = [
+            "protocol.json", "track.jsonl", "phases.jsonl", "events.jsonl", "chunks.jsonl", "audio"
+        ]
+        do {
+            let items = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            return items.contains { name in
+                artifactNames.contains(name) || name.hasSuffix(".wav") || name.hasSuffix(".sha256")
+            }
+        } catch {
+            // Unreadable bundle directory must fail closed rather than look empty
+            return true
+        }
+    }
+
     static func locateSealedBundle(
         forFlightID flightID: UUID,
         bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory()
@@ -87,7 +102,15 @@ nonisolated enum PostFlightPipeline {
             guard isDir else { continue }
 
             let manifestURL = dir.appendingPathComponent("manifest.json")
-            guard fm.fileExists(atPath: manifestURL.path) else { continue }
+            guard fm.fileExists(atPath: manifestURL.path) else {
+                if containsBundleArtifacts(in: dir), firstIndeterminateFailure == nil {
+                    firstIndeterminateFailure = (
+                        url: dir,
+                        reason: "Bundle directory \(dir.lastPathComponent) is missing manifest.json."
+                    )
+                }
+                continue
+            }
 
             let manifest: BundleManifestV1
             do {

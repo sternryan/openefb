@@ -317,13 +317,37 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
         ]) == 100.0)
 
+        // Complete altitude token matching: decimals must not bleed into altitude credit
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 3500", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Over to 122.3500", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 3500", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 3500.5", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 3500", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 3500.", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Phraseology frequency scoring: equivalent spellings score equally, out-of-band scores baseline 50.0
+        let pFreqShort = calc.calculatePhraseology(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "pilot")
+        ])
+        let pFreqPadded = calc.calculatePhraseology(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact 124.700", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "pilot")
+        ])
         let pValidFreq = calc.calculatePhraseology(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact 136.975", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "pilot")
         ])
         let pOutOfBandFreq = calc.calculatePhraseology(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact 136.976", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "pilot")
         ])
-        #expect(pValidFreq != nil && pOutOfBandFreq != nil && pValidFreq! > pOutOfBandFreq!)
+        #expect(pFreqShort == 55.0)
+        #expect(pFreqPadded == 55.0)
+        #expect(pValidFreq == 55.0)
+        #expect(pOutOfBandFreq == 50.0)
 
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
@@ -1273,6 +1297,35 @@ struct PostFlightPipelineTests {
         #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
         #expect(try db.radioScore(forFlight: flightID)?.overallScore == 95.0)
 
+        // Delete manifest.json while protocol.json and WAV chunks remain -> must still fail closed without calling transcriber
+        try FileManager.default.removeItem(at: writer.bundleURL.appendingPathComponent("manifest.json"))
+        switch PostFlightPipeline.locateSealedBundle(forFlightID: flightID, bundlesDirectory: bundleRoot) {
+        case .verificationFailed:
+            break
+        default:
+            Issue.record("Expected .verificationFailed when manifest.json is missing alongside bundle artifacts")
+        }
+
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: flightID,
+                startedAt: t0,
+                fallbackAudioURL: staleWAV,
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                chunkTranscriber: countedTranscriber
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed for missing manifest.json")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError: \(error)")
+                return
+            }
+        }
+        #expect(await countedTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 95.0)
+
         // Non-directory bundlesDirectory also fails closed rather than falling back to local WAV
         switch PostFlightPipeline.locateSealedBundle(forFlightID: flightID, bundlesDirectory: staleWAV) {
         case .verificationFailed:
@@ -1412,20 +1465,33 @@ struct PostFlightPipelineTests {
         try db.savePostFlightAnalysis(flightID: flightID, segments: [seedSeg], radioScore: seedScore)
 
         actor BlockedSignal {
-            private var send2Waiter: CheckedContinuation<Void, Never>?
-            private var reachedSend2 = false
-            var cancelCalled = false
-            var finalizeCalled = false
+            private var blockedWaiters: [CheckedContinuation<Void, Never>] = []
+            private(set) var blockedCount = 0
+            private(set) var cancelCalled = false
+            private(set) var finalizeCalled = false
 
-            func markReachedSend2() {
-                reachedSend2 = true
-                send2Waiter?.resume()
-                send2Waiter = nil
+            func markProducerBlocked() {
+                blockedCount += 1
+                let waiters = blockedWaiters
+                blockedWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
             }
 
-            func waitUntilReachedSend2() async {
-                if reachedSend2 { return }
-                await withCheckedContinuation { cont in send2Waiter = cont }
+            func waitUntilProducerBlocked() async {
+                if blockedCount > 0 { return }
+                await withCheckedContinuation { cont in
+                    blockedWaiters.append(cont)
+                }
+            }
+
+            func abortWaitersForTeardown() {
+                let waiters = blockedWaiters
+                blockedWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
             }
 
             func markCanceled() { cancelCalled = true }
@@ -1433,20 +1499,55 @@ struct PostFlightPipelineTests {
         }
 
         enum TimeoutError: Error { case timedOut }
-        @Sendable func withDeadline<T: Sendable>(seconds: Double = 2.0, operation: @escaping @Sendable () async throws -> T) async throws -> T {
-            try await withThrowingTaskGroup(of: T.self) { group in
-                group.addTask { try await operation() }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                    throw TimeoutError.timedOut
+        final class WatchdogState: @unchecked Sendable {
+            let lock = NSLock()
+            var finished = false
+        }
+        /// Unstructured watchdog that fails promptly on deadline without awaiting a stuck child continuation.
+        @Sendable func runWithWatchdog<T: Sendable>(
+            seconds: Double = 2.0,
+            onTimeout: (@Sendable () async -> Void)? = nil,
+            operation: @escaping @Sendable () async throws -> T
+        ) async throws -> T {
+            let state = WatchdogState()
+            return try await withCheckedThrowingContinuation { cont in
+                let timerTask = Task<Void, Never> {
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    let shouldResume = state.lock.withLock { () -> Bool in
+                        if state.finished { return false }
+                        state.finished = true
+                        return true
+                    }
+                    if shouldResume {
+                        cont.resume(throwing: TimeoutError.timedOut)
+                        if let onTimeout {
+                            Task { await onTimeout() }
+                        }
+                    }
                 }
-                let result = try await group.next()!
-                group.cancelAll()
-                return result
+                Task<Void, Never> {
+                    defer { timerTask.cancel() }
+                    do {
+                        let value = try await operation()
+                        let shouldResume = state.lock.withLock { () -> Bool in
+                            if state.finished { return false }
+                            state.finished = true
+                            return true
+                        }
+                        if shouldResume { cont.resume(returning: value) }
+                    } catch {
+                        let shouldResume = state.lock.withLock { () -> Bool in
+                            if state.finished { return false }
+                            state.finished = true
+                            return true
+                        }
+                        if shouldResume { cont.resume(throwing: error) }
+                    }
+                }
             }
         }
 
-        // 1) Blocked producer wakes when consumer/analyzer throws after channel fills
+        // 1) Blocked producer wakes when consumer/analyzer throws after waitingProducers registration
         struct ConsumerBoom: Error, Equatable {}
         let pcm = makePCMBuffer(sampleCount: 400, amplitude: 200)
         do {
@@ -1457,14 +1558,13 @@ struct PostFlightPipelineTests {
                 func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
                     try await AppleOnDeviceChunkTranscriber.runStreamingAnalysis(
                         maxBufferedChunks: 1,
+                        onProducerBlocked: { Task { await sig.markProducerBlocked() } },
                         feed: { channel in
                             _ = await channel.send(AnalyzerInput(buffer: pcm)) // fills queue (capacity 1)
-                            await sig.markReachedSend2()
                             _ = await channel.send(AnalyzerInput(buffer: pcm)) // suspends in waitingProducers
                         },
                         analyze: { _ in
-                            await sig.waitUntilReachedSend2()
-                            try await Task.sleep(nanoseconds: 15_000_000)
+                            await sig.waitUntilProducerBlocked()
                             throw ConsumerBoom()
                         },
                         finalize: { await sig.markFinalized() },
@@ -1473,7 +1573,7 @@ struct PostFlightPipelineTests {
                     )
                 }
             }
-            try await withDeadline {
+            try await runWithWatchdog(onTimeout: { await sig.abortWaitersForTeardown() }) {
                 do {
                     _ = try await PostFlightPipeline.runOnAudioFile(
                         flightID: flightID,
@@ -1487,13 +1587,14 @@ struct PostFlightPipelineTests {
                     // Expected
                 }
             }
+            #expect(await sig.blockedCount >= 1)
             #expect(await sig.cancelCalled == true)
             #expect(await sig.finalizeCalled == false)
             #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Original clearance preserved"])
             #expect(try db.radioScore(forFlight: flightID)?.overallScore == 93.0)
         }
 
-        // 2) Blocked producer wakes when parent task is cancelled
+        // 2) Blocked producer wakes when parent task is cancelled after waitingProducers registration
         do {
             let sig = BlockedSignal()
             struct BlockedCancelTranscriber: ChunkAudioTranscriber {
@@ -1502,15 +1603,16 @@ struct PostFlightPipelineTests {
                 func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
                     try await AppleOnDeviceChunkTranscriber.runStreamingAnalysis(
                         maxBufferedChunks: 1,
+                        onProducerBlocked: { Task { await sig.markProducerBlocked() } },
                         feed: { channel in
                             _ = await channel.send(AnalyzerInput(buffer: pcm))
-                            await sig.markReachedSend2()
                             _ = await channel.send(AnalyzerInput(buffer: pcm))
                         },
                         analyze: { _ in
                             while !Task.isCancelled {
                                 try await Task.sleep(nanoseconds: 5_000_000)
                             }
+                            throw CancellationError()
                         },
                         finalize: { await sig.markFinalized() },
                         cancelAnalyzer: { await sig.markCanceled() },
@@ -1527,10 +1629,12 @@ struct PostFlightPipelineTests {
                     chunkTranscriber: BlockedCancelTranscriber(sig: sig, pcm: pcm)
                 )
             }
-            await sig.waitUntilReachedSend2()
-            try await Task.sleep(nanoseconds: 15_000_000)
-            parentTask.cancel()
-            try await withDeadline {
+            try await runWithWatchdog(onTimeout: {
+                parentTask.cancel()
+                await sig.abortWaitersForTeardown()
+            }) {
+                await sig.waitUntilProducerBlocked()
+                parentTask.cancel()
                 do {
                     _ = try await parentTask.value
                     Issue.record("Expected CancellationError")
@@ -1538,12 +1642,13 @@ struct PostFlightPipelineTests {
                     // Expected
                 }
             }
+            #expect(await sig.blockedCount >= 1)
             #expect(await sig.cancelCalled == true)
             #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Original clearance preserved"])
             #expect(try db.radioScore(forFlight: flightID)?.overallScore == 93.0)
         }
 
-        // 3) Early consumer completion (reads 1 of 4 buffers with capacity 1 and returns normally) aborts feeder and throws .incompleteAnalysis
+        // 3) Early consumer completion after waitingProducers registration aborts feeder and throws .incompleteAnalysis
         do {
             let sig = BlockedSignal()
             struct EarlyConsumerExitTranscriber: ChunkAudioTranscriber {
@@ -1552,6 +1657,7 @@ struct PostFlightPipelineTests {
                 func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
                     try await AppleOnDeviceChunkTranscriber.runStreamingAnalysis(
                         maxBufferedChunks: 1,
+                        onProducerBlocked: { Task { await sig.markProducerBlocked() } },
                         feed: { channel in
                             for _ in 0..<4 {
                                 guard await channel.send(AnalyzerInput(buffer: pcm)) else { break }
@@ -1559,9 +1665,9 @@ struct PostFlightPipelineTests {
                         },
                         analyze: { channel in
                             var iter = channel.makeAsyncIterator()
-                            _ = await iter.next()
-                            try await Task.sleep(nanoseconds: 15_000_000)
-                            // Return early before EOF while remaining buffers block feeder!
+                            _ = await iter.next() // pops 1; buffer 2 fills capacity=1; buffer 3 parks in waitingProducers
+                            await sig.waitUntilProducerBlocked()
+                            // Return early before EOF while feeder is parked!
                         },
                         finalize: { await sig.markFinalized() },
                         cancelAnalyzer: { await sig.markCanceled() },
@@ -1569,7 +1675,7 @@ struct PostFlightPipelineTests {
                     )
                 }
             }
-            try await withDeadline {
+            try await runWithWatchdog(onTimeout: { await sig.abortWaitersForTeardown() }) {
                 do {
                     _ = try await PostFlightPipeline.runOnAudioFile(
                         flightID: flightID,
@@ -1586,6 +1692,7 @@ struct PostFlightPipelineTests {
                     }
                 }
             }
+            #expect(await sig.blockedCount >= 1)
             #expect(await sig.cancelCalled == true)
             #expect(await sig.finalizeCalled == false)
             #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Original clearance preserved"])

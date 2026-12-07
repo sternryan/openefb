@@ -389,17 +389,6 @@ final class RecordingDatabase: @unchecked Sendable {
 
     // MARK: - Radio Score CRUD
 
-    /// Atomically save or replace the radio technique score for a flight and pipeline.
-    nonisolated func saveRadioScore(_ record: RadioScoreRecord) throws {
-        try dbPool.write { db in
-            try db.execute(
-                sql: "DELETE FROM radio_scores WHERE flightID = ? AND pipelineID = ?",
-                arguments: [record.flightID, record.pipelineID]
-            )
-            try record.insert(db)
-        }
-    }
-
     /// Atomically replace speaker-labeled transcript segments and save the matching radio score
     /// in a single SQLite write transaction so failed/cancelled runs cannot leave mismatched state.
     nonisolated func savePostFlightAnalysis(
