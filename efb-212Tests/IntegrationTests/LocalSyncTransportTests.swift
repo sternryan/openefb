@@ -942,16 +942,20 @@ struct LocalSyncTransportTests {
         }
 
         let serverRoot = dir.appendingPathComponent("Server", isDirectory: true)
+        let oldRevRoot = dir.appendingPathComponent("OldRev", isDirectory: true)
         let srcSwap = dir.appendingPathComponent("SrcSwap", isDirectory: true)
         try FileManager.default.createDirectory(at: serverRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: oldRevRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: srcSwap, withIntermediateDirectories: true)
 
         let flightA = UUID()
         let flightB = UUID()
         let sessionID = "20261206T235800Z_R22C"
+        let otherSessionID = "20261206T235800Z_OTHR"
         let t0 = Date(timeIntervalSince1970: 1_761_800_000)
         let (_, bundleA) = try await createSealedBundle(at: serverRoot, flightID: flightA, sessionID: sessionID, tail: "N922A", startedAt: t0, amplitude: 320)
-        let (_, bundleB) = try await createSealedBundle(at: srcSwap, flightID: flightB, sessionID: sessionID, tail: "N922B", startedAt: t0, amplitude: 640)
+        let (_, bundleAOld) = try await createSealedBundle(at: oldRevRoot, flightID: flightA, sessionID: sessionID, tail: "N922A", startedAt: t0, amplitude: 111)
+        let (_, bundleB) = try await createSealedBundle(at: srcSwap, flightID: flightB, sessionID: otherSessionID, tail: "N922B", startedAt: t0, amplitude: 640)
 
         let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
@@ -960,13 +964,15 @@ struct LocalSyncTransportTests {
         let client = LocalSyncClient(ioTimeoutSeconds: 5.0)
 
         do {
-            // 2. validateFlightAllowed rejection propagates cleanly and preserves existing destination bytes
+            // 2. validateFlightAllowed rejection propagates cleanly and preserves a distinct prior revision on disk
             struct PolicyDenied: Error, Equatable {}
             let existingDest = dir.appendingPathComponent("ExistingDest", isDirectory: true)
             let baselineDest = existingDest.appendingPathComponent(sessionID, isDirectory: true)
             try FileManager.default.createDirectory(at: existingDest, withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: bundleA, to: baselineDest)
+            try FileManager.default.copyItem(at: bundleAOld, to: baselineDest)
+            let servedMap = try directoryFileMap(at: bundleA)
             let beforeMap = try directoryFileMap(at: baselineDest)
+            #expect(beforeMap != servedMap)
             var checkedFlightID: UUID?
             await #expect(throws: PolicyDenied()) {
                 _ = try await client.downloadBundle(
@@ -983,11 +989,12 @@ struct LocalSyncTransportTests {
             #expect(checkedFlightID == flightA)
             #expect(try directoryFileMap(at: baselineDest) == beforeMap)
 
-            // 3. Immutable import copy tampered at beforeFinalImportCopyRead fails and cleans up copy
+            // 3. Final import copy guards across all 3 failure modes at beforeFinalImportCopyRead:
+            //    (a) Checksum mismatch inside copy fails verification and removes orphaned copy
             let importParent = dir.appendingPathComponent("ImportCopyDest", isDirectory: true)
             let importDest = importParent.appendingPathComponent(sessionID, isDirectory: true)
             try FileManager.default.createDirectory(at: importParent, withIntermediateDirectories: true)
-            await #expect(throws: LocalSyncError.self) {
+            await #expect(throws: FlightBundleError.self) {
                 _ = try await client.downloadBundleForImport(
                     sessionID: sessionID,
                     target: target,
@@ -996,8 +1003,64 @@ struct LocalSyncTransportTests {
                     expectedFlightID: flightA,
                     validateFlightAllowed: { _ in },
                     beforeFinalImportCopyRead: { copyURL in
-                        let altManifest = try Data(contentsOf: bundleB.appendingPathComponent("manifest.json"))
-                        try altManifest.write(to: copyURL.appendingPathComponent("manifest.json"), options: .atomic)
+                        let wavURL = copyURL.appendingPathComponent("chunk-00000000.wav")
+                        var wavData = try Data(contentsOf: wavURL)
+                        wavData[wavData.count - 1] ^= 0xFF
+                        try wavData.write(to: wavURL, options: .atomic)
+                    }
+                )
+            }
+            #expect(!(try FileManager.default.contentsOfDirectory(atPath: importParent.path)).contains { $0.hasPrefix(".import-copy-") })
+
+            //    (b) Checksum-valid sealed copy with wrong flight & session ID fails identity checks and removes copy
+            await #expect(throws: LocalSyncError.flightIDCollision(sessionID: sessionID, existingFlightID: flightA, incomingFlightID: flightB)) {
+                _ = try await client.downloadBundleForImport(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: importDest,
+                    expectedFlightID: flightA,
+                    validateFlightAllowed: { _ in },
+                    beforeFinalImportCopyRead: { copyURL in
+                        try FileManager.default.removeItem(at: copyURL)
+                        try FileManager.default.copyItem(at: bundleB, to: copyURL)
+                    }
+                )
+            }
+            #expect(!(try FileManager.default.contentsOfDirectory(atPath: importParent.path)).contains { $0.hasPrefix(".import-copy-") })
+
+            await #expect(throws: LocalSyncError.self) {
+                _ = try await client.downloadBundleForImport(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: importDest,
+                    expectedFlightID: nil,
+                    validateFlightAllowed: { _ in },
+                    beforeFinalImportCopyRead: { copyURL in
+                        try FileManager.default.removeItem(at: copyURL)
+                        try FileManager.default.copyItem(at: bundleB, to: copyURL)
+                    }
+                )
+            }
+            #expect(!(try FileManager.default.contentsOfDirectory(atPath: importParent.path)).contains { $0.hasPrefix(".import-copy-") })
+
+            //    (c) Flight quarantined after staging fails final validateFlightAllowed check and removes copy
+            let quarantinedAfterStage = OSAllocatedUnfairLock<Bool>(initialState: false)
+            await #expect(throws: FlightImportError.flightQuarantined(flightA)) {
+                _ = try await client.downloadBundleForImport(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: importDest,
+                    expectedFlightID: flightA,
+                    validateFlightAllowed: { fid in
+                        if quarantinedAfterStage.withLock({ $0 }) {
+                            throw FlightImportError.flightQuarantined(fid)
+                        }
+                    },
+                    beforeFinalImportCopyRead: { _ in
+                        quarantinedAfterStage.withLock { $0 = true }
                     }
                 )
             }

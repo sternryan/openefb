@@ -367,8 +367,9 @@ struct LocalSyncServerLifecycleTests {
 
         let dummyConn = NWConnection(to: .hostPort(host: "127.0.0.1", port: 1), using: .tcp)
         await server.acceptConnection(dummyConn, from: nil)
-        let stalePINResult = await server.checkAndRecordPIN("00000000", sessionID: staleSessionID)
+        let stalePINResult = await server.checkAndRecordPIN(currentPIN, sessionID: staleSessionID)
         #expect(stalePINResult == .unauthorized)
+        #expect(await server.failedPINAttemptCount == 0)
         await server.recordFailedPINAttempt(sessionID: staleSessionID)
         await server.incrementTransfers(sessionID: staleSessionID)
         let countAfterStaleIncrement = await server.activeTransferCount
@@ -519,8 +520,23 @@ struct LocalSyncServerLifecycleTests {
             _ = try await client.checkHealth(target: .endpoint(endpoint), pin: pin)
         }
 
-        // Listener failure tears down active connections and resets running/transfer state cleanly
+        // Start client-side receives BEFORE listener failure so we directly observe server-initiated socket close
+        var socketCloseLatches: [SyncTestLatch] = []
+        for conn in slowConns {
+            let closeLatch = SyncTestLatch()
+            socketCloseLatches.append(closeLatch)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { _, _, isComplete, err in
+                if isComplete || err != nil {
+                    closeLatch.signal()
+                }
+            }
+        }
+
+        // Listener failure closes active connections and resets running/transfer state cleanly
         await server.simulateListenerFailureForTesting()
+        for closeLatch in socketCloseLatches {
+            try #require(await closeLatch.wait(timeoutSeconds: 3.0))
+        }
         #expect(await server.isRunning == false)
         #expect(await server.activeConnectionCount == 0)
         #expect(await server.activeTransferCount == 0)
