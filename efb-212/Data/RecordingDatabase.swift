@@ -379,9 +379,12 @@ final class RecordingDatabase: @unchecked Sendable {
             throw RecordingDatabaseError.flightIDMismatch(expected: flightID, actual: seg.flightID, table: "transcript_segments")
         }
         try dbPool.write { db in
-            try db.execute(sql: "DELETE FROM transcript_segments WHERE flightID = ?", arguments: [flightID])
+            try db.execute(
+                sql: "DELETE FROM transcript_segments WHERE flightID = ? AND substr(text, 1, 14) != '[INTERRUPTION:'",
+                arguments: [flightID]
+            )
             try db.execute(sql: "DELETE FROM radio_scores WHERE flightID = ?", arguments: [flightID])
-            for seg in segments {
+            for seg in segments where !seg.text.hasPrefix("[INTERRUPTION:") {
                 try seg.insert(db)
             }
         }
@@ -411,8 +414,11 @@ final class RecordingDatabase: @unchecked Sendable {
             )
         }
         try dbPool.write { db in
-            try db.execute(sql: "DELETE FROM transcript_segments WHERE flightID = ?", arguments: [flightID])
-            for seg in segments {
+            try db.execute(
+                sql: "DELETE FROM transcript_segments WHERE flightID = ? AND substr(text, 1, 14) != '[INTERRUPTION:'",
+                arguments: [flightID]
+            )
+            for seg in segments where !seg.text.hasPrefix("[INTERRUPTION:") {
                 try seg.insert(db)
             }
             try db.execute(

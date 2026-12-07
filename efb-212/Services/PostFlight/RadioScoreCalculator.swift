@@ -45,8 +45,58 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }()
 
     private static let candidateFrequencyRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "(?<![0-9a-z.])(\\d{3}\\.\\d{1,3})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+        try! NSRegularExpression(pattern: "(?<![0-9a-z.])(\\d{3}\\.\\d{1,3})(?:\\s*mhz)?(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
+
+    private static let atcRunwayRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\brunway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+    }()
+
+    private static let pilotRunwayRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:runway|rwy|hold\\s+short(?:\\s+of)?(?:\\s+runway)?|cleared\\s+(?:for\\s+takeoff|to\\s+land)(?:\\s+runway)?)\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+    }()
+
+    private static let atcHeadingRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:(?:turn\\s+)?(left|right)\\s+)?heading\\s+(\\d{3})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+    }()
+
+    private static let pilotHeadingRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:(?:turn\\s+)?(left|right)\\s+(?:heading|hdg)\\s+|(?:turn\\s+)(left|right)\\s+|(?:heading|hdg|fly)\\s+)(\\d{3})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+    }()
+
+    static func normalizeRunwayDesignator(_ raw: String) -> String {
+        let collapsed = raw
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if collapsed.hasSuffix(" left") {
+            return String(collapsed.dropLast(" left".count)) + "l"
+        }
+        if collapsed.hasSuffix(" right") {
+            return String(collapsed.dropLast(" right".count)) + "r"
+        }
+        if collapsed.hasSuffix(" center") {
+            return String(collapsed.dropLast(" center".count)) + "c"
+        }
+        if collapsed.hasSuffix(" centre") {
+            return String(collapsed.dropLast(" centre".count)) + "c"
+        }
+        return collapsed
+    }
+
+    private static func extractPilotHeadingMentions(from normalizedReply: String) -> [(direction: String?, heading: String)] {
+        let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
+        return pilotHeadingRegex.matches(in: normalizedReply, options: [], range: range).compactMap { match in
+            guard match.numberOfRanges >= 4,
+                  let hdgRange = Range(match.range(at: 3), in: normalizedReply) else {
+                return nil
+            }
+            let dir1 = Range(match.range(at: 1), in: normalizedReply).map { String(normalizedReply[$0]).lowercased() }
+            let dir2 = Range(match.range(at: 2), in: normalizedReply).map { String(normalizedReply[$0]).lowercased() }
+            return (direction: dir1 ?? dir2, heading: String(normalizedReply[hdgRange]))
+        }
+    }
 
     private static let decimalTokenRegex: NSRegularExpression = {
         try! NSRegularExpression(pattern: "(?<![0-9a-z])\\d+(?:\\.\\d+)+[a-z]*", options: [.caseInsensitive])
@@ -109,8 +159,6 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let clearanceTokenRegexes: [(kind: ClearanceToken.Kind, regex: NSRegularExpression)] = {
         let defs: [(ClearanceToken.Kind, String)] = [
-            (.runway, "\\brunway\\s+(\\d{1,2}[LCR]?)(?![0-9a-z]|\\.\\d)"),
-            (.heading, "\\bheading\\s+(\\d{3})(?![0-9a-z]|\\.\\d)"),
             (.squawk, "\\bsquawk\\s+(\\d{4})(?![0-9a-z]|\\.\\d)"),
             (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight\\s+level\\s+\\d{3})(?![0-9a-z]|\\.\\d)"),
         ]
@@ -243,6 +291,25 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 }
             }
         }
+        for match in atcRunwayRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 2 {
+            if let swiftRange = Range(match.range(at: 1), in: text) {
+                let normalized = normalizeRunwayDesignator(String(text[swiftRange]))
+                if !normalized.isEmpty {
+                    tokens.append(ClearanceToken(kind: .runway, value: normalized))
+                }
+            }
+        }
+        for match in atcHeadingRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 3 {
+            if let hdgRange = Range(match.range(at: 2), in: text) {
+                let hdg = String(text[hdgRange])
+                if let dirRange = Range(match.range(at: 1), in: text) {
+                    let dir = text[dirRange].lowercased()
+                    tokens.append(ClearanceToken(kind: .heading, value: "\(dir):\(hdg)"))
+                } else {
+                    tokens.append(ClearanceToken(kind: .heading, value: hdg))
+                }
+            }
+        }
         for khz in extractVHFComFrequenciesKHz(from: text) {
             tokens.append(ClearanceToken(kind: .frequency, value: String(khz)))
         }
@@ -254,9 +321,24 @@ nonisolated struct RadioScoreCalculator: Sendable {
         let pattern: String
         switch token.kind {
         case .runway:
-            pattern = "\\b(?:runway|rwy|hold\\s+short(?:\\s+of)?(?:\\s+runway)?|cleared\\s+(?:for\\s+takeoff|to\\s+land)(?:\\s+runway)?)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
+            let replyRange = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
+            let replyRunways = pilotRunwayRegex.matches(in: normalizedReply, options: [], range: replyRange).compactMap { match -> String? in
+                guard match.numberOfRanges >= 2,
+                      let r = Range(match.range(at: 1), in: normalizedReply) else {
+                    return nil
+                }
+                return normalizeRunwayDesignator(String(normalizedReply[r]))
+            }
+            return replyRunways.contains(token.value)
         case .heading:
-            pattern = "\\b(?:heading|hdg|fly|turn\\s+(?:left|right)(?:\\s+heading)?)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
+            let mentions = extractPilotHeadingMentions(from: normalizedReply)
+            let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                let expectedDir = parts[0]
+                let expectedHdg = parts[1]
+                return mentions.contains { $0.heading == expectedHdg && $0.direction == expectedDir }
+            }
+            return mentions.contains { $0.heading == token.value && $0.direction == nil }
         case .squawk:
             pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
         case .frequency:

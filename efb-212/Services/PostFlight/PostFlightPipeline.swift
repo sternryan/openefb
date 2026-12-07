@@ -81,7 +81,10 @@ nonisolated enum PostFlightPipeline {
 
     static func locateSealedBundle(
         forFlightID flightID: UUID,
-        bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory()
+        bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory(),
+        bundleReader: @Sendable (URL) throws -> LoadedFlightBundle = {
+            try FlightBundleReader.read(bundleURL: $0, verifyChecksums: true)
+        }
     ) -> SealedBundleLookupResult {
         let fm = FileManager.default
         let rootValues: URLResourceValues
@@ -180,7 +183,19 @@ nonisolated enum PostFlightPipeline {
             }
 
             do {
-                let verified = try FlightBundleReader.read(bundleURL: dir, verifyChecksums: true)
+                let verified = try bundleReader(dir)
+                guard verified.manifest.flightID == flightID else {
+                    return .verificationFailed(
+                        bundleURL: dir,
+                        reason: "Verified bundle flightID (\(verified.manifest.flightID)) does not match requested flightID (\(flightID))."
+                    )
+                }
+                guard verified.manifest.sealed else {
+                    return .verificationFailed(
+                        bundleURL: dir,
+                        reason: "Verified bundle \(dir.lastPathComponent) is not sealed."
+                    )
+                }
                 return .found(verified)
             } catch {
                 return .verificationFailed(bundleURL: dir, reason: error.localizedDescription)
@@ -203,12 +218,19 @@ nonisolated enum PostFlightPipeline {
         locale: Locale = Locale(identifier: "en-US"),
         recordingDB: RecordingDatabase,
         bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory(),
+        bundleReader: @Sendable (URL) throws -> LoadedFlightBundle = {
+            try FlightBundleReader.read(bundleURL: $0, verifyChecksums: true)
+        },
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
-        switch locateSealedBundle(forFlightID: flightID, bundlesDirectory: bundlesDirectory) {
+        switch locateSealedBundle(
+            forFlightID: flightID,
+            bundlesDirectory: bundlesDirectory,
+            bundleReader: bundleReader
+        ) {
         case .found(let bundle):
             return try await run(
                 bundle: bundle,
