@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -88,12 +89,13 @@ def phraseology_metrics(hypothesis: str, reference: Optional[str] = None) -> Dic
     }
     if reference is not None:
         ref_tokens = extract_phraseology_tokens(reference)
-        ref_flat = [(k, v) for k, vals in ref_tokens.items() for v in vals]
-        hyp_flat = set((k, v) for k, vals in hyp_tokens.items() for v in vals)
-        matched = sum(1 for item in ref_flat if item in hyp_flat)
-        result["reference_total_tokens"] = len(ref_flat)
+        ref_counts = Counter((k, v) for k, vals in ref_tokens.items() for v in vals)
+        hyp_counts = Counter((k, v) for k, vals in hyp_tokens.items() for v in vals)
+        total_ref = sum(ref_counts.values())
+        matched = sum(min(count, hyp_counts[key]) for key, count in ref_counts.items())
+        result["reference_total_tokens"] = total_ref
         result["matched_tokens"] = matched
-        result["token_recall"] = round(matched / float(len(ref_flat)), 4) if ref_flat else 1.0
+        result["token_recall"] = round(matched / float(total_ref), 4) if total_ref else 1.0
     return result
 
 
@@ -133,18 +135,18 @@ def discover_and_verify_chunks(bundle_dir: Path) -> Tuple[Dict[str, Any], List[D
     verified: List[Dict[str, Any]] = []
     for wav_path in wav_candidates:
         receipt_path = wav_path.parent / f"{wav_path.name}.done.json"
+        if not receipt_path.is_file():
+            raise ValueError(f"Missing chunk receipt: {receipt_path.name}")
         actual_sha = sha256_file(wav_path)
         actual_bytes = wav_path.stat().st_size
-        receipt: Optional[Dict[str, Any]] = None
-        if receipt_path.is_file():
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            expected_sha = str(receipt.get("sha256", "")).strip().lower()
-            if not expected_sha:
-                raise ValueError(f"Empty sha256 in receipt: {receipt_path.name}")
-            if expected_sha != actual_sha.lower():
-                raise ValueError(
-                    f"SHA-256 mismatch for {wav_path.name}: expected {expected_sha}, got {actual_sha}"
-                )
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        expected_sha = str(receipt.get("sha256", "")).strip().lower()
+        if not expected_sha:
+            raise ValueError(f"Empty sha256 in receipt: {receipt_path.name}")
+        if expected_sha != actual_sha.lower():
+            raise ValueError(
+                f"SHA-256 mismatch for {wav_path.name}: expected {expected_sha}, got {actual_sha}"
+            )
         duration_s = wav_duration_seconds(wav_path)
         verified.append(
             {
@@ -209,10 +211,17 @@ def transcribe_chunk_http(
     timeout_s: float,
     max_retries: int = 2,
     retry_delay_s: float = 0.25,
+    expected_sha256: Optional[str] = None,
 ) -> str:
     url = base_url.rstrip("/")
     endpoint = f"{url}/audio/transcriptions" if url.endswith("/v1") else f"{url}/v1/audio/transcriptions"
     audio_bytes = wav_path.read_bytes()
+    if expected_sha256 is not None:
+        actual_sha = hashlib.sha256(audio_bytes).hexdigest().lower()
+        if actual_sha != expected_sha256.lower():
+            raise ValueError(
+                f"Chunk modified after verification ({wav_path.name}): expected {expected_sha256}, got {actual_sha}"
+            )
     body, content_type = encode_multipart_form(
         fields={"model": model_id, "response_format": "verbose_json"},
         file_field="file",
@@ -287,6 +296,7 @@ def evaluate_bundle(
                 wav_path=chunk["path"],
                 api_token=api_token,
                 timeout_s=timeout_s,
+                expected_sha256=chunk["sha256"],
             )
         c_elapsed = round(time.monotonic() - c_start, 4)
         transcript_parts.append(hyp)

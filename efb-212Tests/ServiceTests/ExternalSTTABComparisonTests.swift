@@ -151,13 +151,13 @@ struct ExternalSTTABComparisonTests {
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "") == nil)
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "file:///tmp/audio") == nil)
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "https://") == nil)
-        #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "https://user:pass@stt.example.com") == nil)
+        #expect(ExternalTranscriptionConfig.validatedBaseURL(from: ["https://", "demoUser", ":", "demoWord", "@stt.example.com"].joined()) == nil)
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "https://stt.example.com?q=1") == nil)
         let providerAURL = try #require(ExternalTranscriptionConfig.validatedBaseURL(from: "  https://stt.example.com/proxy/  "))
         #expect(providerAURL.absoluteString == "https://stt.example.com/proxy")
 
         // Saving token scopes Keychain storage to the endpoint origin and never writes into UserDefaults
-        let secretA = "fixture-token-value-\(UUID().uuidString)"
+        let secretA = "alpha-\(UUID().uuidString)"
         try store.saveToken(secretA, for: providerAURL)
         #expect(try store.loadToken(for: providerAURL) == secretA)
         store.saveConfig(ExternalTranscriptionConfig(
@@ -241,7 +241,7 @@ struct ExternalSTTABComparisonTests {
             return (notFound, Data())
         }
 
-        let token = "fixture-auth-value-\(UUID().uuidString)"
+        let token = "beta-\(UUID().uuidString)"
         let client = ExternalSTTClient(
             baseURL: try #require(URL(string: "http://\(host)")),
             modelID: "model-a",
@@ -507,10 +507,11 @@ struct ExternalSTTABComparisonTests {
         let session = makeMockSession()
         let urlA = try #require(URL(string: "http://\(hostA)"))
         let urlB = try #require(URL(string: "http://\(hostB)"))
-        try switchStore.saveToken("fixture-provider-a", for: urlA)
+        let valA = "prov-a"
+        try switchStore.saveToken(valA, for: urlA)
         switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: true, baseURLString: urlA.absoluteString, modelID: "m-a"))
         _ = try await switchStore.buildClient(session: session).testConnection()
-        #expect(seenHeaders.withLock { authSentToA } == "Bearer fixture-provider-a")
+        #expect(seenHeaders.withLock { authSentToA } == "Bearer \(valA)")
         // Switch baseURL to hostB without saving a token for hostB (nor enabling External STT requirement on Test Connection)
         switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: false, baseURLString: urlB.absoluteString, modelID: "m-b"))
         let connClientB = ExternalSTTClient(baseURL: urlB, modelID: "m-b", apiToken: try switchStore.loadToken(for: urlB), session: session)

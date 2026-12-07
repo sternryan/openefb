@@ -198,5 +198,63 @@ class ABEvalTests(unittest.TestCase):
             server.server_close()
 
 
+    def test_missing_receipt_aborts_before_any_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = make_bundle(Path(tmp))
+            # Add a second WAV without a .done.json receipt
+            chunk1 = bundle / "chunk_0001.wav"
+            write_test_wav(chunk1)
+            state = _MockState()
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(ValueError):
+                    ab_eval.evaluate_bundle(
+                        bundle_dir=bundle,
+                        base_url=f"http://127.0.0.1:{server.server_port}",
+                        model_id="test-model",
+                        api_token=None,
+                        reference_text=None,
+                        timeout_s=5.0,
+                        dry_run=False,
+                    )
+                self.assertEqual(state.calls, 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_post_verification_tamper_rejected_before_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = make_bundle(Path(tmp))
+            state = _MockState()
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(ValueError):
+                    ab_eval.transcribe_chunk_http(
+                        base_url=f"http://127.0.0.1:{server.server_port}",
+                        model_id="test-model",
+                        wav_path=bundle / "chunk_0000.wav",
+                        api_token=None,
+                        timeout_s=5.0,
+                        expected_sha256="0" * 64,
+                    )
+                self.assertEqual(state.calls, 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_repeated_reference_tokens_multiset_recall(self) -> None:
+        metrics = ab_eval.phraseology_metrics(
+            "Roger heading 270",
+            reference="Turn heading 270, later fly heading 270",
+        )
+        self.assertEqual(metrics["reference_total_tokens"], 2)
+        self.assertEqual(metrics["matched_tokens"], 1)
+        self.assertEqual(metrics["token_recall"], 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()
