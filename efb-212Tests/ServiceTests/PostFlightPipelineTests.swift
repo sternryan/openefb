@@ -349,6 +349,23 @@ struct PostFlightPipelineTests {
         #expect(pValidFreq == 55.0)
         #expect(pOutOfBandFreq == 50.0)
 
+        // ATC decimal prefix must NOT extract incomplete altitude; sentence-final period MUST still extract; attached unit MHz must score baseline 50.0
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 3500.5", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 3500.", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 3500.", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270, maintaining 3500.", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculatePhraseology(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact 136.976MHz", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "pilot")
+        ]) == 50.0)
+
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -1326,6 +1343,96 @@ struct PostFlightPipelineTests {
         #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
         #expect(try db.radioScore(forFlight: flightID)?.overallScore == 95.0)
 
+        // Unsealed matching manifest for this flight must fail closed rather than fall back to standalone audio
+        let unsealedManifest = BundleManifestV1(
+            schemaVersion: 1,
+            flightID: flightID,
+            sessionID: "20261207T030000Z_R3",
+            source: .iphone,
+            startedAtUTC: BundleFormatting.utcString(from: t0),
+            endedAtUTC: nil,
+            timeTrusted: true,
+            hasGPS: false,
+            aircraftTail: "N81234",
+            sealed: false
+        )
+        try JSONEncoder().encode(unsealedManifest).write(to: writer.bundleURL.appendingPathComponent("manifest.json"))
+        switch PostFlightPipeline.locateSealedBundle(forFlightID: flightID, bundlesDirectory: bundleRoot) {
+        case .verificationFailed:
+            break
+        default:
+            Issue.record("Expected .verificationFailed for matching unsealed manifest")
+        }
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: flightID,
+                startedAt: t0,
+                fallbackAudioURL: staleWAV,
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                chunkTranscriber: countedTranscriber
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed for matching unsealed manifest")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError: \(error)")
+                return
+            }
+        }
+        #expect(await countedTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 95.0)
+
+        // Inspection failure (unreadable child bundle dir & unreadable bundles root parent) fails closed without calling transcriber
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: writer.bundleURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: writer.bundleURL.path) }
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: flightID,
+                startedAt: t0,
+                fallbackAudioURL: staleWAV,
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                chunkTranscriber: countedTranscriber
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on unreadable bundle directory")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError: \(error)")
+                return
+            }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: writer.bundleURL.path)
+        #expect(await countedTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 95.0)
+
+        let lockedParent = dir.appendingPathComponent("LockedParent", isDirectory: true)
+        let lockedBundles = lockedParent.appendingPathComponent("Bundles", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedBundles, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedParent.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedParent.path) }
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: flightID,
+                startedAt: t0,
+                fallbackAudioURL: staleWAV,
+                recordingDB: db,
+                bundlesDirectory: lockedBundles,
+                chunkTranscriber: countedTranscriber
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed on unreadable bundlesDirectory parent")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError: \(error)")
+                return
+            }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedParent.path)
+        #expect(await countedTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Baseline preserved clearance"])
+        #expect(try db.radioScore(forFlight: flightID)?.overallScore == 95.0)
+
         // Non-directory bundlesDirectory also fails closed rather than falling back to local WAV
         switch PostFlightPipeline.locateSealedBundle(forFlightID: flightID, bundlesDirectory: staleWAV) {
         case .verificationFailed:
@@ -1648,26 +1755,48 @@ struct PostFlightPipelineTests {
             #expect(try db.radioScore(forFlight: flightID)?.overallScore == 93.0)
         }
 
-        // 3) Early consumer completion after waitingProducers registration aborts feeder and throws .incompleteAnalysis
+        // 3) Early consumer completion gates feeder after first receive so send 3 is guaranteed parked at consumer exit
         do {
             let sig = BlockedSignal()
+            actor ReceiveGate {
+                private var waiters: [CheckedContinuation<Void, Never>] = []
+                private var didReceive = false
+                func markFirstReceived() {
+                    didReceive = true
+                    let list = waiters
+                    waiters.removeAll()
+                    for w in list { w.resume() }
+                }
+                func waitForFirstReceive() async {
+                    if didReceive { return }
+                    await withCheckedContinuation { cont in waiters.append(cont) }
+                }
+                func abortForTeardown() { markFirstReceived() }
+            }
+            let receiveGate = ReceiveGate()
             struct EarlyConsumerExitTranscriber: ChunkAudioTranscriber {
                 let sig: BlockedSignal
+                let receiveGate: ReceiveGate
                 let pcm: AVAudioPCMBuffer
                 func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
                     try await AppleOnDeviceChunkTranscriber.runStreamingAnalysis(
                         maxBufferedChunks: 1,
                         onProducerBlocked: { Task { await sig.markProducerBlocked() } },
                         feed: { channel in
-                            for _ in 0..<4 {
+                            // Send 1 fills capacity-1 queue without blocking, then wait for consumer to pop it
+                            guard await channel.send(AnalyzerInput(buffer: pcm)) else { return }
+                            await receiveGate.waitForFirstReceive()
+                            // Queue is now empty: send 2 refills queue, send 3 MUST park in waitingProducers
+                            for _ in 0..<3 {
                                 guard await channel.send(AnalyzerInput(buffer: pcm)) else { break }
                             }
                         },
                         analyze: { channel in
                             var iter = channel.makeAsyncIterator()
-                            _ = await iter.next() // pops 1; buffer 2 fills capacity=1; buffer 3 parks in waitingProducers
+                            _ = await iter.next()
+                            await receiveGate.markFirstReceived()
                             await sig.waitUntilProducerBlocked()
-                            // Return early before EOF while feeder is parked!
+                            // Consumer exits while send 3 is parked and no further next() will ever run!
                         },
                         finalize: { await sig.markFinalized() },
                         cancelAnalyzer: { await sig.markCanceled() },
@@ -1675,14 +1804,17 @@ struct PostFlightPipelineTests {
                     )
                 }
             }
-            try await runWithWatchdog(onTimeout: { await sig.abortWaitersForTeardown() }) {
+            try await runWithWatchdog(onTimeout: {
+                await receiveGate.abortForTeardown()
+                await sig.abortWaitersForTeardown()
+            }) {
                 do {
                     _ = try await PostFlightPipeline.runOnAudioFile(
                         flightID: flightID,
                         audioURL: wavURL,
                         startedAt: t0,
                         recordingDB: db,
-                        chunkTranscriber: EarlyConsumerExitTranscriber(sig: sig, pcm: pcm)
+                        chunkTranscriber: EarlyConsumerExitTranscriber(sig: sig, receiveGate: receiveGate, pcm: pcm)
                     )
                     Issue.record("Expected AudioBatchTranscriptionError.incompleteAnalysis")
                 } catch let error as AudioBatchTranscriptionError {
@@ -1692,7 +1824,7 @@ struct PostFlightPipelineTests {
                     }
                 }
             }
-            #expect(await sig.blockedCount >= 1)
+            #expect(await sig.blockedCount == 1)
             #expect(await sig.cancelCalled == true)
             #expect(await sig.finalizeCalled == false)
             #expect(try db.transcriptSegments(forFlight: flightID).map(\.text) == ["Original clearance preserved"])
@@ -1825,5 +1957,139 @@ struct PostFlightPipelineTests {
         }
         try await writerTask.value
         try await readerTask.value
+    }
+
+    @Test func v4MigrationPreservesExistingV3TranscriptsAndSupportsScoredAnalysis() throws {
+        let dir = try makeTempDir("v3-upgrade")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbPath = dir.appendingPathComponent("recording.sqlite").path
+        let pool = try DatabasePool(path: dbPath)
+
+        // Seed schema at v3 (exact v1, v2_debrief, v3_bundle_events tables without speaker or radio_scores)
+        var v3Migrator = DatabaseMigrator()
+        v3Migrator.registerMigration("v1") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS track_points (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    timestamp REAL NOT NULL,
+                    latitude REAL NOT NULL,
+                    longitude REAL NOT NULL,
+                    altitudeFeet REAL NOT NULL,
+                    groundSpeedKnots REAL NOT NULL,
+                    verticalSpeedFPM REAL NOT NULL,
+                    courseDegrees REAL NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS transcript_segments (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    timestamp REAL NOT NULL,
+                    text TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    audioStartTime REAL NOT NULL,
+                    audioEndTime REAL NOT NULL,
+                    flightPhase TEXT NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS phase_markers (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    startTimestamp REAL NOT NULL,
+                    endTimestamp REAL,
+                    latitude REAL NOT NULL,
+                    longitude REAL NOT NULL
+                )
+                """)
+        }
+        v3Migrator.registerMigration("v2_debrief") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS debrief_results (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    narrativeSummary TEXT NOT NULL,
+                    phaseObservationsJSON TEXT NOT NULL,
+                    improvementsJSON TEXT NOT NULL,
+                    overallRating INTEGER NOT NULL,
+                    generatedAt REAL NOT NULL,
+                    promptTokensEstimate INTEGER,
+                    responseTokensEstimate INTEGER
+                )
+                """)
+        }
+        v3Migrator.registerMigration("v3_bundle_events") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS bundle_events (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    timestamp REAL NOT NULL,
+                    eventType TEXT NOT NULL,
+                    detail TEXT NOT NULL
+                )
+                """)
+        }
+        try v3Migrator.migrate(pool)
+
+        let flightID = UUID()
+        let segID = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_762_006_000)
+        try pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO transcript_segments (id, flightID, timestamp, text, confidence, audioStartTime, audioEndTime, flightPhase)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                arguments: [segID, flightID, t0.timeIntervalSinceReferenceDate, "Pre-upgrade radio call", 0.91, 1.0, 3.0, "cruise"]
+            )
+        }
+
+        // Reopen through RecordingDatabase -> triggers v4_speaker_and_radio_scores migration
+        let upgradedDB = try RecordingDatabase(dbPool: pool)
+        let migratedSegs = try upgradedDB.transcriptSegments(forFlight: flightID)
+        try #require(migratedSegs.count == 1)
+        #expect(migratedSegs[0].id == segID)
+        #expect(migratedSegs[0].text == "Pre-upgrade radio call")
+        #expect(migratedSegs[0].speaker == nil)
+        #expect(try upgradedDB.radioScores(forFlight: flightID).isEmpty)
+
+        // Save scored analysis onto upgraded DB and reload
+        let scoredSeg = TranscriptSegmentRecord(
+            id: segID,
+            flightID: flightID,
+            timestamp: t0,
+            text: "Post-upgrade scored call",
+            confidence: 0.96,
+            audioStartTime: 1.0,
+            audioEndTime: 3.0,
+            flightPhase: "cruise",
+            speaker: SpeakerRole.pilot.rawValue
+        )
+        let score = RadioScoreRecord(
+            flightID: flightID,
+            pipelineID: "on_device",
+            overallScore: 89.0,
+            brevityScore: 90.0,
+            phraseologyScore: 88.0,
+            readbackScore: nil,
+            responseLatencyScore: nil,
+            segmentCount: 1,
+            pilotSegmentCount: 1,
+            atcSegmentCount: 0,
+            diarizationProvider: "Upgraded Provider"
+        )
+        try upgradedDB.savePostFlightAnalysis(flightID: flightID, segments: [scoredSeg], radioScore: score)
+
+        let reloadedSegs = try upgradedDB.transcriptSegments(forFlight: flightID)
+        let reloadedScore = try #require(try upgradedDB.radioScore(forFlight: flightID))
+        let snapshot = try upgradedDB.flightSummarySnapshot(forFlight: flightID)
+        #expect(reloadedSegs.map(\.speaker) == [SpeakerRole.pilot.rawValue])
+        #expect(reloadedSegs.map(\.text) == ["Post-upgrade scored call"])
+        #expect(reloadedScore.overallScore == 89.0)
+        #expect(snapshot.transcriptSegments.count == 1)
+        #expect(snapshot.radioScore?.overallScore == 89.0)
     }
 }

@@ -49,7 +49,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }()
 
     private static let decimalTokenRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "(?<![0-9a-z])\\d+(?:\\.\\d+)+(?![0-9a-z])", options: [.caseInsensitive])
+        try! NSRegularExpression(pattern: "(?<![0-9a-z])\\d+(?:\\.\\d+)+[a-z]*", options: [.caseInsensitive])
     }()
 
     /// Parse a VHF airband voice communication frequency token into integer kHz (118.000...136.975 MHz).
@@ -109,10 +109,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let clearanceTokenRegexes: [(kind: ClearanceToken.Kind, regex: NSRegularExpression)] = {
         let defs: [(ClearanceToken.Kind, String)] = [
-            (.runway, "\\brunway\\s+(\\d{1,2}[LCR]?)\\b"),
-            (.heading, "\\bheading\\s+(\\d{3})\\b"),
-            (.squawk, "\\bsquawk\\s+(\\d{4})\\b"),
-            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight level \\d{3})\\b"),
+            (.runway, "\\brunway\\s+(\\d{1,2}[LCR]?)(?![0-9a-z]|\\.\\d)"),
+            (.heading, "\\bheading\\s+(\\d{3})(?![0-9a-z]|\\.\\d)"),
+            (.squawk, "\\bsquawk\\s+(\\d{4})(?![0-9a-z]|\\.\\d)"),
+            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight\\s+level\\s+\\d{3})(?![0-9a-z]|\\.\\d)"),
         ]
         return defs.compactMap { kind, pat in
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }

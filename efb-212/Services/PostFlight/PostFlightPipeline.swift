@@ -64,16 +64,39 @@ nonisolated enum PostFlightPipeline {
         }
     }
 
+    private static func isNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain &&
+            (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError) {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isNotFoundError(underlying)
+        }
+        return false
+    }
+
     static func locateSealedBundle(
         forFlightID flightID: UUID,
         bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory()
     ) -> SealedBundleLookupResult {
         let fm = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: bundlesDirectory.path, isDirectory: &isDirectory) else {
-            return .notFound
+        let rootValues: URLResourceValues
+        do {
+            rootValues = try bundlesDirectory.resourceValues(forKeys: [.isDirectoryKey])
+        } catch {
+            if isNotFoundError(error) {
+                return .notFound
+            }
+            return .verificationFailed(
+                bundleURL: bundlesDirectory,
+                reason: "Failed to inspect bundles directory: \(error.localizedDescription)"
+            )
         }
-        guard isDirectory.boolValue else {
+        guard rootValues.isDirectory == true else {
             return .verificationFailed(
                 bundleURL: bundlesDirectory,
                 reason: "Bundles directory path is not a directory."
@@ -98,15 +121,36 @@ nonisolated enum PostFlightPipeline {
         let sortedDirs = dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }
         var firstIndeterminateFailure: (url: URL, reason: String)?
         for dir in sortedDirs {
-            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            guard isDir else { continue }
-
-            let manifestURL = dir.appendingPathComponent("manifest.json")
-            guard fm.fileExists(atPath: manifestURL.path) else {
-                if containsBundleArtifacts(in: dir), firstIndeterminateFailure == nil {
+            let dirValues: URLResourceValues
+            do {
+                dirValues = try dir.resourceValues(forKeys: [.isDirectoryKey])
+            } catch {
+                if firstIndeterminateFailure == nil {
                     firstIndeterminateFailure = (
                         url: dir,
-                        reason: "Bundle directory \(dir.lastPathComponent) is missing manifest.json."
+                        reason: "Failed to inspect bundle candidate \(dir.lastPathComponent): \(error.localizedDescription)"
+                    )
+                }
+                continue
+            }
+            guard dirValues.isDirectory == true else { continue }
+
+            let manifestURL = dir.appendingPathComponent("manifest.json")
+            let manifestData: Data
+            do {
+                manifestData = try Data(contentsOf: manifestURL)
+            } catch {
+                if isNotFoundError(error) {
+                    if containsBundleArtifacts(in: dir), firstIndeterminateFailure == nil {
+                        firstIndeterminateFailure = (
+                            url: dir,
+                            reason: "Bundle directory \(dir.lastPathComponent) is missing manifest.json."
+                        )
+                    }
+                } else if firstIndeterminateFailure == nil {
+                    firstIndeterminateFailure = (
+                        url: dir,
+                        reason: "Failed to read manifest in \(dir.lastPathComponent): \(error.localizedDescription)"
                     )
                 }
                 continue
@@ -114,20 +158,25 @@ nonisolated enum PostFlightPipeline {
 
             let manifest: BundleManifestV1
             do {
-                let manifestData = try Data(contentsOf: manifestURL)
                 manifest = try decoder.decode(BundleManifestV1.self, from: manifestData)
             } catch {
                 if firstIndeterminateFailure == nil {
                     firstIndeterminateFailure = (
                         url: dir,
-                        reason: "Damaged or unreadable manifest in \(dir.lastPathComponent): \(error.localizedDescription)"
+                        reason: "Damaged manifest in \(dir.lastPathComponent): \(error.localizedDescription)"
                     )
                 }
                 continue
             }
 
-            guard manifest.sealed, manifest.flightID == flightID else {
+            guard manifest.flightID == flightID else {
                 continue
+            }
+            guard manifest.sealed else {
+                return .verificationFailed(
+                    bundleURL: dir,
+                    reason: "Bundle \(dir.lastPathComponent) for flight is incomplete (unsealed)."
+                )
             }
 
             do {
