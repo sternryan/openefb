@@ -230,6 +230,7 @@ nonisolated enum AudioBatchTranscriptionError: Error, LocalizedError, Equatable,
     case audioConversionFailed(String)
     case audioReadFailed(String)
     case incompleteAnalysis(String)
+    case missingCommitAuthorization
 
     var errorDescription: String? {
         switch self {
@@ -243,6 +244,8 @@ nonisolated enum AudioBatchTranscriptionError: Error, LocalizedError, Equatable,
             return "Failed to read audio samples: \(detail)"
         case .incompleteAnalysis(let detail):
             return "Speech analyzer stopped before consuming all audio input: \(detail)"
+        case .missingCommitAuthorization:
+            return "Refused to persist batch transcription without a quarantine commit gate."
         }
     }
 }
@@ -962,10 +965,21 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         locale: Locale = Locale(identifier: "en-US"),
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         persist: Bool = true,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
         try Task.checkCancellation()
-        let capturedRevision: Int64? = persist ? try recordingDB.transcriptRevision(forFlight: bundle.manifest.flightID) : nil
+        let flightID = bundle.manifest.flightID
+        let capturedRevision: Int64?
+        if persist {
+            guard let commitCriticalSection else {
+                throw AudioBatchTranscriptionError.missingCommitAuthorization
+            }
+            capturedRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+            try commitCriticalSection(flightID) {}
+        } else {
+            capturedRevision = nil
+        }
         let staged = try FlightBundleReader.stageVerifiedBundle(bundle)
         defer { staged.cleanup() }
         return try await transcribeVerifiedBundle(
@@ -975,6 +989,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             chunkTranscriber: chunkTranscriber,
             persist: persist,
             expectedTranscriptRevision: capturedRevision,
+            commitCriticalSection: commitCriticalSection,
             onProgress: onProgress
         )
     }
@@ -988,19 +1003,25 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         persist: Bool = true,
         expectedTranscriptRevision: Int64? = nil,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
         let bundle = staged.bundle
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
         let flightID = bundle.manifest.flightID
-        let capturedRevision: Int64? = if persist {
-            if let expectedTranscriptRevision {
-                expectedTranscriptRevision
-            } else {
-                try recordingDB.transcriptRevision(forFlight: flightID)
+        let capturedRevision: Int64?
+        if persist {
+            guard let commitCriticalSection else {
+                throw AudioBatchTranscriptionError.missingCommitAuthorization
             }
+            if let expectedTranscriptRevision {
+                capturedRevision = expectedTranscriptRevision
+            } else {
+                capturedRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+            }
+            try commitCriticalSection(flightID) {}
         } else {
-            nil
+            capturedRevision = nil
         }
         let flightStart = BundleFormatting.parseUTC(bundle.manifest.startedAtUTC) ?? Date()
         let resolvedMarkers = phaseMarkers.isEmpty ? bundle.phaseMarkers : phaseMarkers
@@ -1035,12 +1056,15 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         }
 
         try Task.checkCancellation()
-        if persist {
-            try recordingDB.replaceTranscriptSegments(
-                forFlight: flightID,
-                segments: allSegments,
-                expectedTranscriptRevision: capturedRevision
-            )
+        if persist, let commitCriticalSection {
+            try commitCriticalSection(flightID) {
+                try Task.checkCancellation()
+                try recordingDB.replaceTranscriptSegments(
+                    forFlight: flightID,
+                    segments: allSegments,
+                    expectedTranscriptRevision: capturedRevision
+                )
+            }
         }
         return allSegments
     }
@@ -1054,10 +1078,20 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         phaseMarkers: [PhaseMarkerRecord] = [],
         locale: Locale = Locale(identifier: "en-US"),
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
-        persist: Bool = true
+        persist: Bool = true,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
         try Task.checkCancellation()
-        let capturedRevision: Int64? = persist ? try recordingDB.transcriptRevision(forFlight: flightID) : nil
+        let capturedRevision: Int64?
+        if persist {
+            guard let commitCriticalSection else {
+                throw AudioBatchTranscriptionError.missingCommitAuthorization
+            }
+            capturedRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+            try commitCriticalSection(flightID) {}
+        } else {
+            capturedRevision = nil
+        }
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
         let raw = try await transcriber.transcribeChunk(at: audioURL, locale: locale)
         try Task.checkCancellation()
@@ -1069,12 +1103,15 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             phaseMarkers: phaseMarkers
         )
         try Task.checkCancellation()
-        if persist {
-            try recordingDB.replaceTranscriptSegments(
-                forFlight: flightID,
-                segments: segments,
-                expectedTranscriptRevision: capturedRevision
-            )
+        if persist, let commitCriticalSection {
+            try commitCriticalSection(flightID) {
+                try Task.checkCancellation()
+                try recordingDB.replaceTranscriptSegments(
+                    forFlight: flightID,
+                    segments: segments,
+                    expectedTranscriptRevision: capturedRevision
+                )
+            }
         }
         return segments
     }

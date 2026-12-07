@@ -121,7 +121,33 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let requestOrQueryPrefixRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i)|could\\s+(?:we|i)|may\\s+(?:we|i)|are\\s+we\\s+cleared|am\\s+i\\s+cleared|is\\s+that|confirm|verify|say\\s+again)\\b",
+            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i)|could\\s+(?:we|i)|may\\s+(?:we|i)|are\\s+we|am\\s+i|were\\s+we|was\\s+i|is\\s+that|do\\s+you\\s+want|should\\s+(?:we|i)|confirm|verify|say\\s+again)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let bareNumericPostCorrectionRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+    }()
+
+    private static let clauseSquawkHintRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:squawk|squawking|transponder)\\s+\\d{4}\\b", options: [.caseInsensitive])
+    }()
+
+    private static let clauseHeadingHintRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:(?:turn\\s+)?(left|right)\\s+)?(?:heading|hdg|fly)\\s+\\d{3}\\b|\\bturn\\s+(left|right)\\s+\\d{3}\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let clauseFlightLevelHintRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:flight\\s+level|fl)\\s*\\d{3}\\b", options: [.caseInsensitive])
+    }()
+
+    private static let clauseAltitudeHintRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?|altitude)\\s+\\d{3,5}\\b|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -364,7 +390,145 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 return true
             }
         }
+
+        let suffix = text[matchRange.upperBound...]
+        for ch in suffix {
+            if ch == "?" {
+                return true
+            }
+            if ch == "." || ch == ";" || ch == "!" {
+                break
+            }
+        }
         return false
+    }
+
+    private static func resolveBareNumericCorrections(in rawText: String) -> String {
+        var text = rawText
+        var searchOffset = text.startIndex
+        while searchOffset < text.endIndex {
+            let searchNS = NSRange(searchOffset..<text.endIndex, in: text)
+            guard let markerMatch = correctionMarkerRegex.firstMatch(in: text, options: [], range: searchNS),
+                  let markerRange = Range(markerMatch.range, in: text) else {
+                break
+            }
+            let markerWord = text[markerRange].lowercased()
+            guard markerWord == "correction" else {
+                searchOffset = markerRange.upperBound
+                continue
+            }
+
+            let tail = String(text[markerRange.upperBound...])
+            let tailNS = NSRange(tail.startIndex..<tail.endIndex, in: tail)
+            guard let bareMatch = bareNumericPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
+                  bareMatch.numberOfRanges >= 3,
+                  let wsNS = Range(bareMatch.range(at: 1), in: tail),
+                  let digitsRange = Range(bareMatch.range(at: 2), in: tail) else {
+                searchOffset = markerRange.upperBound
+                continue
+            }
+            let digits = String(tail[digitsRange])
+
+            let prefix = text[..<markerRange.lowerBound]
+            let sentencePrefix: Substring
+            if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+                sentencePrefix = prefix[prefix.index(after: delimIdx)...]
+            } else {
+                sentencePrefix = prefix
+            }
+            var trimmed = sentencePrefix
+            while let last = trimmed.last, last.isWhitespace || last == "," {
+                trimmed = trimmed.dropLast()
+            }
+            let priorClause: String
+            if let commaIdx = trimmed.lastIndex(of: ",") {
+                priorClause = String(trimmed[trimmed.index(after: commaIdx)...])
+            } else {
+                priorClause = String(trimmed)
+            }
+            let priorNS = NSRange(priorClause.startIndex..<priorClause.endIndex, in: priorClause)
+
+            var insertedKeyword: String?
+            if digits.count == 4,
+               clauseSquawkHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
+                insertedKeyword = "squawk "
+            } else if digits.count == 3,
+                      let hdgMatch = clauseHeadingHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) {
+                let dir1 = Range(hdgMatch.range(at: 1), in: priorClause).map { String(priorClause[$0]).lowercased() }
+                let dir2 = Range(hdgMatch.range(at: 2), in: priorClause).map { String(priorClause[$0]).lowercased() }
+                if let dir = dir1 ?? dir2 {
+                    insertedKeyword = "\(dir) heading "
+                } else {
+                    insertedKeyword = "heading "
+                }
+            } else if digits.count == 3,
+                      clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
+                insertedKeyword = "flight level "
+            } else if clauseAltitudeHintRegex.firstMatch(in: priorClause, options: [], range: priorNS) != nil {
+                insertedKeyword = "maintain "
+            }
+
+            guard let keyword = insertedKeyword else {
+                searchOffset = markerRange.upperBound
+                continue
+            }
+
+            let wsCount = tail.distance(from: tail.startIndex, to: wsNS.upperBound)
+            let digitsCount = tail.distance(from: digitsRange.lowerBound, to: digitsRange.upperBound)
+            let insertionPoint = text.index(markerRange.upperBound, offsetBy: wsCount)
+            text.insert(contentsOf: keyword, at: insertionPoint)
+            let advanceEnd = text.index(insertionPoint, offsetBy: keyword.count + digitsCount)
+            searchOffset = advanceEnd
+        }
+        return text
+    }
+
+    private static func filterRetractedRunwayMentions(
+        _ mentions: [(action: String?, designator: String, range: Range<String.Index>)],
+        in text: String,
+        regex: NSRegularExpression
+    ) -> [(action: String?, designator: String, range: Range<String.Index>)] {
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let markers = correctionMarkerRegex.matches(in: text, options: [], range: fullRange)
+        guard !markers.isEmpty else {
+            return mentions
+        }
+
+        var active = mentions
+        for i in 0..<markers.count {
+            guard let markerRange = Range(markers[i].range, in: text) else { continue }
+            let markerWord = text[markerRange].lowercased()
+            let nextStart: String.Index
+            if i + 1 < markers.count, let nextRange = Range(markers[i + 1].range, in: text) {
+                nextStart = nextRange.lowerBound
+            } else {
+                nextStart = text.endIndex
+            }
+            let afterSegment = String(text[markerRange.upperBound..<nextStart])
+
+            if markerWord == "disregard" {
+                active.removeAll { $0.range.lowerBound < markerRange.lowerBound }
+                continue
+            }
+
+            let postRunways = extractRunwayMentions(from: afterSegment, regex: regex)
+            let afterNS = NSRange(afterSegment.startIndex..<afterSegment.endIndex, in: afterSegment)
+            let hasActionKeyword = runwayActionKeywordRegex.firstMatch(in: afterSegment, options: [], range: afterNS) != nil
+            guard !postRunways.isEmpty || hasActionKeyword else { continue }
+
+            let postDesignators = Set(postRunways.map(\.designator))
+            let preIndices = active.indices.filter { active[$0].range.lowerBound < markerRange.lowerBound }
+            guard let lastPreIdx = preIndices.last else { continue }
+
+            var indicesToDrop = Set<Int>([lastPreIdx])
+            for idx in preIndices where postDesignators.contains(active[idx].designator) {
+                indicesToDrop.insert(idx)
+            }
+            active = active.enumerated().compactMap { offset, item in
+                indicesToDrop.contains(offset) ? nil : item
+            }
+        }
+        return active
     }
 
     private static func filterRetractedMentions<T>(
@@ -575,25 +739,42 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return scores.reduce(0.0, +) / Double(scores.count)
     }
 
-    private static func extractClearanceTokens(from text: String) -> [ClearanceToken] {
+    private static func extractClearanceTokens(from rawText: String) -> [ClearanceToken] {
+        let text = resolveBareNumericCorrections(in: rawText)
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var tokens: [ClearanceToken] = []
         for (kind, regex) in clearanceTokenRegexes {
-            let matches = regex.matches(in: text, options: [], range: range)
-            for match in matches where match.numberOfRanges >= 2 {
-                if let fullRange = Range(match.range, in: text),
-                   isProhibitedInstruction(in: text, matchRange: fullRange) {
-                    continue
+            let rawKindMatches = regex.matches(in: text, options: [], range: range).compactMap { match -> (token: ClearanceToken, range: Range<String.Index>)? in
+                guard match.numberOfRanges >= 2,
+                      let fullRange = Range(match.range, in: text),
+                      let swiftRange = Range(match.range(at: 1), in: text) else {
+                    return nil
                 }
-                if let swiftRange = Range(match.range(at: 1), in: text) {
-                    let normalized = normalizeForClearanceMatch(String(text[swiftRange]))
-                    if !normalized.isEmpty {
-                        tokens.append(ClearanceToken(kind: kind, value: normalized))
-                    }
+                let normalized = normalizeForClearanceMatch(String(text[swiftRange]))
+                guard !normalized.isEmpty else { return nil }
+                return (ClearanceToken(kind: kind, value: normalized), fullRange)
+            }
+            let replacementRegex = (kind == .squawk) ? anySquawkMentionRegex : anyAltitudeMentionRegex
+            let activeKindMatches = filterRetractedMentions(
+                rawKindMatches,
+                in: text,
+                rangeOf: { $0.range },
+                hasKindReplacementAfterCorrection: { after in
+                    let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
+                    return replacementRegex.firstMatch(in: after, options: [], range: nsRange) != nil
                 }
+            )
+            for item in activeKindMatches where !isProhibitedInstruction(in: text, matchRange: item.range) {
+                tokens.append(item.token)
             }
         }
-        for mention in extractRunwayMentions(from: text, regex: atcRunwayRegex) {
+
+        let activeRunways = filterRetractedRunwayMentions(
+            extractRunwayMentions(from: text, regex: atcRunwayRegex),
+            in: text,
+            regex: atcRunwayRegex
+        )
+        for mention in activeRunways {
             let prohibited = isProhibitedInstruction(in: text, matchRange: mention.range)
             if prohibited {
                 if let action = mention.action {
@@ -607,29 +788,52 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 tokens.append(ClearanceToken(kind: .runway, value: mention.designator))
             }
         }
-        for match in atcHeadingRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 3 {
-            if let fullRange = Range(match.range, in: text),
-               isProhibitedInstruction(in: text, matchRange: fullRange) {
-                continue
+
+        let rawHeadings = atcHeadingRegex.matches(in: text, options: [], range: range).compactMap { match -> (value: String, range: Range<String.Index>)? in
+            guard match.numberOfRanges >= 3,
+                  let fullRange = Range(match.range, in: text),
+                  let hdgRange = Range(match.range(at: 2), in: text) else {
+                return nil
             }
-            if let hdgRange = Range(match.range(at: 2), in: text) {
-                let hdg = String(text[hdgRange])
-                if let dirRange = Range(match.range(at: 1), in: text) {
-                    let dir = text[dirRange].lowercased()
-                    tokens.append(ClearanceToken(kind: .heading, value: "\(dir):\(hdg)"))
-                } else {
-                    tokens.append(ClearanceToken(kind: .heading, value: hdg))
-                }
+            let hdg = String(text[hdgRange])
+            if let dirRange = Range(match.range(at: 1), in: text) {
+                return ("\(text[dirRange].lowercased()):\(hdg)", fullRange)
             }
+            return (hdg, fullRange)
         }
-        for match in candidateFrequencyRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 2 {
-            guard let fullRange = Range(match.range, in: text),
-                  !isProhibitedInstruction(in: text, matchRange: fullRange),
+        let activeHeadings = filterRetractedMentions(
+            rawHeadings,
+            in: text,
+            rangeOf: { $0.range },
+            hasKindReplacementAfterCorrection: { after in
+                let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
+                return atcHeadingRegex.firstMatch(in: after, options: [], range: nsRange) != nil
+                    || !extractPilotHeadingMentions(from: after).isEmpty
+            }
+        )
+        for item in activeHeadings where !isProhibitedInstruction(in: text, matchRange: item.range) {
+            tokens.append(ClearanceToken(kind: .heading, value: item.value))
+        }
+
+        let rawFreqs = candidateFrequencyRegex.matches(in: text, options: [], range: range).compactMap { match -> (khz: Int, range: Range<String.Index>)? in
+            guard match.numberOfRanges >= 2,
+                  let fullRange = Range(match.range, in: text),
                   let tokRange = Range(match.range(at: 1), in: text),
                   let khz = parseVHFComFrequencyKHz(String(text[tokRange])) else {
-                continue
+                return nil
             }
-            tokens.append(ClearanceToken(kind: .frequency, value: String(khz)))
+            return (khz, fullRange)
+        }
+        let activeFreqs = filterRetractedMentions(
+            rawFreqs,
+            in: text,
+            rangeOf: { $0.range },
+            hasKindReplacementAfterCorrection: { after in
+                !extractVHFComFrequenciesKHz(from: after).isEmpty
+            }
+        )
+        for item in activeFreqs where !isProhibitedInstruction(in: text, matchRange: item.range) {
+            tokens.append(ClearanceToken(kind: .frequency, value: String(item.khz)))
         }
         return tokens
     }
@@ -639,18 +843,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
         let pattern: String
         switch token.kind {
         case .runway:
-            let rawRunways = extractRunwayMentions(from: normalizedReply, regex: pilotRunwayRegex)
-            let allReplyRunways = filterRetractedMentions(
-                rawRunways,
+            let allReplyRunways = filterRetractedRunwayMentions(
+                extractRunwayMentions(from: normalizedReply, regex: pilotRunwayRegex),
                 in: normalizedReply,
-                rangeOf: { $0.range },
-                hasKindReplacementAfterCorrection: { after in
-                    if !extractRunwayMentions(from: after, regex: pilotRunwayRegex).isEmpty {
-                        return true
-                    }
-                    let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
-                    return runwayActionKeywordRegex.firstMatch(in: after, options: [], range: nsRange) != nil
-                }
+                regex: pilotRunwayRegex
             )
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2 {
@@ -789,7 +985,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
 
             guard let pilotSeg = matchedPilot else { continue }
-            let normalizedReply = Self.normalizeForClearanceMatch(pilotSeg.text)
+            let normalizedReply = Self.resolveBareNumericCorrections(
+                in: Self.normalizeForClearanceMatch(pilotSeg.text)
+            )
             let hitCount = expectedTokens.filter { Self.matchesReadback($0, in: normalizedReply) }.count
             pairScores.append((Double(hitCount) / Double(expectedTokens.count)) * 100.0)
         }

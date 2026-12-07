@@ -314,7 +314,12 @@ struct FlightDetailView: View {
                 return
             }
             flightRecord.transcriptSegmentCount = result.segments.count
-            try? modelContext.save()
+            var metadataSaveWarning: String?
+            do {
+                try modelContext.save()
+            } catch {
+                metadataSaveWarning = "Flight summary metadata update failed: \(error.localizedDescription)"
+            }
             radioScore = result.radioScoreRecord
             if result.usedDiarizationFallback {
                 if let reason = result.diarizationFallbackReason, !reason.isEmpty {
@@ -324,6 +329,9 @@ struct FlightDetailView: View {
                 }
             } else {
                 analysisStatusNote = "Completed on-device analysis (\(result.segments.count) segments)."
+            }
+            if let metadataSaveWarning {
+                analysisError = metadataSaveWarning
             }
         } catch is CancellationError {
             if appState.isFlightQuarantined(flightRecord.id) {
