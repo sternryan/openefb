@@ -303,6 +303,39 @@ nonisolated struct SpeakerMapper: Sendable {
         return finalMapping
     }
 
+    private static func isLikelyVerbatimReadback(
+        _ segment: TranscriptSegmentRecord,
+        following previous: TranscriptSegmentRecord
+    ) -> Bool {
+        let gap = segment.audioStartTime - previous.audioEndTime
+        guard gap >= -0.5, gap <= RadioScoreCalculator.readbackSearchWindowSeconds else {
+            return false
+        }
+        let lower = segment.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.range(of: "^(?:correction|disregard)\\b", options: .regularExpression) != nil {
+            return false
+        }
+        let atcAdvisoryMarkers = [
+            "radar contact", "radar service terminated", "traffic ", "wind ",
+            "altimeter ", "caution ", "say altitude", "say heading", "frequency change approved"
+        ]
+        if atcAdvisoryMarkers.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let prevTokens = RadioScoreCalculator.extractClearanceTokens(from: previous.text)
+        guard !prevTokens.isEmpty else {
+            return false
+        }
+        if prevTokens.contains(where: { RadioScoreCalculator.matchesReadback($0, inRawReply: segment.text) }) {
+            return true
+        }
+        let curTokens = RadioScoreCalculator.extractClearanceTokens(from: segment.text)
+        guard !curTokens.isEmpty else {
+            return false
+        }
+        return Set(curTokens.map(\.kind)).isSubset(of: Set(prevTokens.map(\.kind)))
+    }
+
     /// Annotate transcript segments with resolved speaker roles using the same primary overlap winner
     /// as role mapping, or direct text classification on fallback / non-overlapping segments.
     func applySpeakerMapping(
@@ -317,22 +350,40 @@ nonisolated struct SpeakerMapper: Sendable {
             ? mapSpeakers(diarizationSegments: diarization.segments, transcriptSegments: segments)
             : [:]
 
-        return segments.map { seg in
+        var mapped: [TranscriptSegmentRecord] = []
+        mapped.reserveCapacity(segments.count)
+        var previousSegment: TranscriptSegmentRecord?
+        var previousRole: SpeakerRole?
+
+        for seg in segments {
             var matchedDiarizationRole: SpeakerRole?
             if canUseDiarization,
                let bestSpeakerID = Self.primarySpeakerID(for: seg, intervalsBySpeaker: intervalsBySpeaker),
                let role = speakerMap[bestSpeakerID] {
                 matchedDiarizationRole = role
             }
-            let assignedRole: SpeakerRole
+            let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var assignedRole: SpeakerRole
             if let matchedDiarizationRole {
                 assignedRole = matchedDiarizationRole
-            } else if !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if !trimmed.isEmpty {
                 assignedRole = detector.detectSpeaker(text: seg.text)
+                if assignedRole == .atc,
+                   previousRole == .atc,
+                   let prevSeg = previousSegment,
+                   Self.isLikelyVerbatimReadback(seg, following: prevSeg) {
+                    assignedRole = .pilot
+                }
             } else {
                 assignedRole = .unknown
             }
-            return TranscriptSegmentRecord(
+
+            if !trimmed.isEmpty {
+                previousSegment = seg
+                previousRole = assignedRole
+            }
+
+            mapped.append(TranscriptSegmentRecord(
                 id: seg.id,
                 flightID: seg.flightID,
                 timestamp: seg.timestamp,
@@ -342,7 +393,8 @@ nonisolated struct SpeakerMapper: Sendable {
                 audioEndTime: seg.audioEndTime,
                 flightPhase: seg.flightPhase,
                 speaker: assignedRole.rawValue
-            )
+            ))
         }
+        return mapped
     }
 }

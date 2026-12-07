@@ -559,9 +559,30 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 let clauseLeadingText = isEmptyTail ? String(text[matchRange]) : clauseStr
                 let leadingNS = NSRange(clauseLeadingText.startIndex..<clauseLeadingText.endIndex, in: clauseLeadingText)
                 if imperativeInstructionOpenerRegex.firstMatch(in: clauseLeadingText, options: [], range: leadingNS) != nil {
-                    let prevClause = String(clauses[idx - 1])
-                    let prevNS = NSRange(prevClause.startIndex..<prevClause.endIndex, in: prevClause)
-                    if compoundRequestOpenerRegex.firstMatch(in: prevClause, options: [], range: prevNS) == nil {
+                    var hasPrecedingCompoundRequest = false
+                    for earlierIdx in stride(from: idx - 1, through: 0, by: -1) {
+                        let earlierStr = String(clauses[earlierIdx])
+                        let earlierNS = NSRange(earlierStr.startIndex..<earlierStr.endIndex, in: earlierStr)
+                        let earlierCompEnd = compoundRequestOpenerRegex
+                            .matches(in: earlierStr, options: [], range: earlierNS)
+                            .last
+                            .map { $0.range.location + $0.range.length }
+                        let earlierResetEnd = queryCorrectionResetRegex
+                            .matches(in: earlierStr, options: [], range: earlierNS)
+                            .last
+                            .map { $0.range.location + $0.range.length }
+                        if let compEnd = earlierCompEnd, let resetEnd = earlierResetEnd {
+                            hasPrecedingCompoundRequest = compEnd > resetEnd
+                            break
+                        } else if earlierCompEnd != nil {
+                            hasPrecedingCompoundRequest = true
+                            break
+                        } else if earlierResetEnd != nil {
+                            hasPrecedingCompoundRequest = false
+                            break
+                        }
+                    }
+                    if !hasPrecedingCompoundRequest {
                         break
                     }
                 }
@@ -951,7 +972,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
     }()
 
-    private struct ClearanceToken: Equatable {
+    struct ClearanceToken: Equatable, Sendable {
         enum Kind: Equatable {
             case runway
             case heading
@@ -1084,7 +1105,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return scores.reduce(0.0, +) / Double(scores.count)
     }
 
-    private static func extractClearanceTokens(from rawText: String) -> [ClearanceToken] {
+    static func extractClearanceTokens(from rawText: String) -> [ClearanceToken] {
         let text = resolveBareNumericCorrections(in: rawText)
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var tokens: [ClearanceToken] = []
@@ -1195,7 +1216,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return tokens
     }
 
-    private static func matchesReadback(_ token: ClearanceToken, in normalizedReply: String) -> Bool {
+    static func matchesReadback(_ token: ClearanceToken, inRawReply rawReply: String) -> Bool {
+        let resolved = resolveBareNumericCorrections(in: rawReply)
+        let normalized = normalizeForClearanceMatch(resolved)
+        return matchesReadback(token, in: normalized)
+    }
+
+    static func matchesReadback(_ token: ClearanceToken, in normalizedReply: String) -> Bool {
         let escaped = NSRegularExpression.escapedPattern(for: token.value)
         let pattern: String
         switch token.kind {

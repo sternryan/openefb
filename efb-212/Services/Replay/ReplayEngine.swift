@@ -74,6 +74,9 @@ final class ReplayEngine {
     /// Active private staged audio file attached to the player, if any.
     var activeAudioURL: URL? { audioPlayer?.url }
 
+    /// Current playback timestamp inside the attached audio file, if loaded.
+    var currentAudioTime: TimeInterval? { audioPlayer?.currentTime }
+
     private final class StagedAudioLifetime: @unchecked Sendable {
         let staged: StagedAudioFile
         init(_ staged: StagedAudioFile) {
@@ -154,7 +157,8 @@ final class ReplayEngine {
             recordingStartTime = [flightStartDate, trackPoints.first?.timestamp, transcriptOrigin]
                 .compactMap { $0 }
                 .min() ?? Date()
-            audioStartOffset = transcriptOrigin.map {
+            let audioOrigin = transcriptOrigin ?? flightStartDate
+            audioStartOffset = audioOrigin.map {
                 max(0, $0.timeIntervalSince(recordingStartTime))
             } ?? 0
 

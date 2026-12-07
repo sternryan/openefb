@@ -1190,6 +1190,43 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but won't be able to fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
 
+        // 3-item compound request preserves request state across intermediate items ("squawk 1234")
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Requesting heading 270, squawk 1234, maintain 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Fallback speaker mapping disambiguates consecutive verbatim readback pairs before scoring
+        let fallbackDiar = DiarizationResult(segments: [], processingDuration: 0, providerName: "Text Heuristic Fallback", usedFallback: true)
+        let verbatimSquawkSegs = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1234", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1234", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(verbatimSquawkSegs.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: verbatimSquawkSegs) == 100.0)
+
+        let wrongSquawkFallback = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1234", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Squawk 4321", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(wrongSquawkFallback.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.calculateReadbackAccuracy(segments: wrongSquawkFallback) == 0.0)
+
+        let multiClearanceATCFallback = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb"),
+            ],
+            diarization: fallbackDiar
+        )
+        #expect(multiClearanceATCFallback.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.atc.rawValue])
+
         // Angle-qualified correction ("280 degrees") retracts prior heading 270
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
@@ -4462,7 +4499,19 @@ struct PostFlightPipelineTests {
             gpsOnlyEngine.cleanup()
         }
 
-        // Delayed audio/transcript origin (+30s after flight/track start) translates end to 60s and offsets seeking
+        // Delayed audio/transcript origin (+30s after flight/track start) translates end to 75s with a 45s WAV
+        // and offsets both audio player seeking and transcript highlighting.
+        let delayed45sWAV = prodRecordings.appendingPathComponent("delayed-45s.wav")
+        let delayed45sPCMBytes = 45 * 32_000
+        var delayed45sData = FlightBundleReader.makeWAVHeader(
+            dataByteCount: UInt32(delayed45sPCMBytes),
+            sampleRate: 16_000,
+            channels: 1,
+            bitsPerSample: 16
+        )
+        delayed45sData.append(Data(count: delayed45sPCMBytes))
+        try delayed45sData.write(to: delayed45sWAV)
+
         let delayedAudioFlightID = UUID()
         try db.insertTrackPoint(TrackPointRecord(
             flightID: delayedAudioFlightID,
@@ -4496,17 +4545,65 @@ struct PostFlightPipelineTests {
         ))
         try await MainActor.run {
             let delayedEngine = ReplayEngine()
-            try delayedEngine.loadFlight(flightID: delayedAudioFlightID, recordingDB: db, audioURL: nil)
-            #expect(abs(delayedEngine.totalDuration - 60.0) < 0.01)
+            try delayedEngine.loadFlight(
+                flightID: delayedAudioFlightID,
+                recordingDB: db,
+                audioURL: delayed45sWAV,
+                trustedAudioRoot: prodRecordings
+            )
+            #expect(abs(delayedEngine.totalDuration - 75.0) < 0.05)
             delayedEngine.seekTo(20.0)
             #expect(delayedEngine.currentTranscriptIndex == nil)
+            #expect(abs((delayedEngine.currentAudioTime ?? -1) - 0.0) < 0.05)
             delayedEngine.seekTo(40.0)
             #expect(delayedEngine.currentTranscriptIndex == 0)
+            #expect(abs((delayedEngine.currentAudioTime ?? -1) - 10.0) < 0.05)
             delayedEngine.seekTo(59.5)
             #expect(delayedEngine.currentTranscriptIndex == 0)
             delayedEngine.seekTo(60.0)
             #expect(delayedEngine.currentTranscriptIndex == nil)
+            #expect(abs((delayedEngine.currentAudioTime ?? -1) - 30.0) < 0.05)
             delayedEngine.cleanup()
+        }
+
+        // Empty-transcript standalone recording whose flightStartDate is 30s after first GPS fix
+        // uses flightStartDate as audio origin (audio spans 30...75s, duration 75s).
+        let emptyTranscriptDelayedID = UUID()
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: emptyTranscriptDelayedID,
+            timestamp: ltBase,
+            latitude: 37.0,
+            longitude: -122.0,
+            altitudeFeet: 3000.0,
+            groundSpeedKnots: 100.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: emptyTranscriptDelayedID,
+            timestamp: ltBase.addingTimeInterval(5.0),
+            latitude: 37.05,
+            longitude: -122.05,
+            altitudeFeet: 3050.0,
+            groundSpeedKnots: 100.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try await MainActor.run {
+            let emptyTranscriptEngine = ReplayEngine()
+            try emptyTranscriptEngine.loadFlight(
+                flightID: emptyTranscriptDelayedID,
+                recordingDB: db,
+                audioURL: delayed45sWAV,
+                trustedAudioRoot: prodRecordings,
+                flightStartDate: ltBase.addingTimeInterval(30.0)
+            )
+            #expect(abs(emptyTranscriptEngine.totalDuration - 75.0) < 0.05)
+            emptyTranscriptEngine.seekTo(20.0)
+            #expect(abs((emptyTranscriptEngine.currentAudioTime ?? -1) - 0.0) < 0.05)
+            emptyTranscriptEngine.seekTo(40.0)
+            #expect(abs((emptyTranscriptEngine.currentAudioTime ?? -1) - 10.0) < 0.05)
+            emptyTranscriptEngine.cleanup()
         }
     }
 
