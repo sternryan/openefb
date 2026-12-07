@@ -141,7 +141,7 @@ nonisolated enum PostFlightPipeline {
             let manifestURL = dir.appendingPathComponent("manifest.json")
             let manifestData: Data
             do {
-                manifestData = try Data(contentsOf: manifestURL)
+                manifestData = try FlightBundleReader.readBoundedRegularFile(at: manifestURL)
             } catch {
                 if isNotFoundError(error) {
                     if containsBundleArtifacts(in: dir), firstIndeterminateFailure == nil {
@@ -229,8 +229,8 @@ nonisolated enum PostFlightPipeline {
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
-        try commitCriticalSection?(flightID) {}
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
+        try commitCriticalSection?(flightID) {}
         switch locateSealedBundle(
             forFlightID: flightID,
             bundlesDirectory: bundlesDirectory,
@@ -294,8 +294,8 @@ nonisolated enum PostFlightPipeline {
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
         let flightID = bundle.manifest.flightID
-        try commitCriticalSection?(flightID) {}
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
+        try commitCriticalSection?(flightID) {}
 
         let staged: StagedVerifiedBundle
         do {
@@ -373,8 +373,8 @@ nonisolated enum PostFlightPipeline {
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
-        try commitCriticalSection?(flightID) {}
         let resolvedRevision = try expectedTranscriptRevision ?? recordingDB.transcriptRevision(forFlight: flightID)
+        try commitCriticalSection?(flightID) {}
 
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)

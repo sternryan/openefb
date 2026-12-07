@@ -464,8 +464,13 @@ nonisolated struct FlightBundleReader: Sendable {
         // Load manifest.json if present; synthesize Pi-compatible manifest when absent (sfr-pi fixture)
         let manifestURL = bundleURL.appendingPathComponent("manifest.json")
         let manifest: BundleManifestV1
-        if fm.fileExists(atPath: manifestURL.path) {
-            let data = try Data(contentsOf: manifestURL)
+        var loadedManifestData: Data?
+        do {
+            loadedManifestData = try readBoundedRegularFile(at: manifestURL)
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            loadedManifestData = nil
+        }
+        if let data = loadedManifestData {
             var decoded = try JSONDecoder().decode(BundleManifestV1.self, from: data)
             if !trackPoints.isEmpty {
                 decoded.hasGPS = true
@@ -521,6 +526,66 @@ nonisolated struct FlightBundleReader: Sendable {
             totalAudioDurationSeconds: totalDuration,
             totalBytes: totalBytes
         )
+    }
+
+    static let maxManifestBytes: Int64 = 1_048_576
+
+    /// Open a metadata file with `O_NONBLOCK | O_NOFOLLOW`, verify via `fstat` that it is a regular
+    /// file within `maxBytes`, and read its contents boundedly so special files (FIFOs) cannot block.
+    static func readBoundedRegularFile(
+        at url: URL,
+        maxBytes: Int64 = maxManifestBytes
+    ) throws -> Data {
+        let fd = url.path.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        }
+        guard fd >= 0 else {
+            let err = errno
+            if err == ENOENT {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
+            }
+            throw FlightBundleError.invalidManifest(
+                "Failed to open \(url.lastPathComponent) (errno \(err))."
+            )
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw FlightBundleError.invalidManifest("\(url.lastPathComponent) is not a regular file.")
+        }
+        guard Int64(st.st_size) <= maxBytes else {
+            Darwin.close(fd)
+            throw FlightBundleError.invalidManifest(
+                "\(url.lastPathComponent) exceeds maximum allowed size (\(maxBytes) bytes)."
+            )
+        }
+
+        let flags = Darwin.fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+
+        var data = Data()
+        while true {
+            let remaining = maxBytes - Int64(data.count)
+            if remaining <= 0 {
+                let extra = try handle.read(upToCount: 1) ?? Data()
+                if !extra.isEmpty {
+                    throw FlightBundleError.invalidManifest(
+                        "\(url.lastPathComponent) exceeds maximum allowed size (\(maxBytes) bytes)."
+                    )
+                }
+                break
+            }
+            let block = try handle.read(upToCount: Int(min(65_536, remaining))) ?? Data()
+            if block.isEmpty { break }
+            data.append(block)
+        }
+        return data
     }
 
     /// Open a chunk source with `O_NONBLOCK | O_NOFOLLOW` after resolving symlinks, verify `fstat`

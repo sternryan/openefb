@@ -20,11 +20,16 @@ import Testing
 struct PostFlightPipelineTests {
 
     private nonisolated final class CommitGateBox: @unchecked Sendable {
+        private let targetEntry: Int
         private let lock = NSLock()
         private var entries = 0
         private var commitEntered = false
         private var enteredCont: CheckedContinuation<Void, Never>?
         let releaseSemaphore = DispatchSemaphore(value: 0)
+
+        init(targetEntry: Int = 2) {
+            self.targetEntry = targetEntry
+        }
 
         func waitUntilCommitEntered() async {
             await withCheckedContinuation { cont in
@@ -39,9 +44,9 @@ struct PostFlightPipelineTests {
         }
 
         func enterAndRun(_ operation: () throws -> Void) throws {
-            let isCommitEntry: Bool = lock.withLock {
+            let shouldWait: Bool = lock.withLock {
                 entries += 1
-                if entries == 2 {
+                if entries == targetEntry {
                     commitEntered = true
                     enteredCont?.resume()
                     enteredCont = nil
@@ -49,7 +54,7 @@ struct PostFlightPipelineTests {
                 }
                 return false
             }
-            if isCommitEntry {
+            if shouldWait {
                 releaseSemaphore.wait()
             }
             try operation()
@@ -600,6 +605,37 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Turn right heading 270, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Right heading 270, maintain 4000, correction, maintain 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 100.0)
+        // Sequential two-marker correction must keep first runway retraction retracted even when last correction updates altitude
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 27, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 27, correction, holding short of runway 27, maintain 4000, correction, maintain 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 50.0)
+        // Cross-kind correction isolation: heading correction must not erase altitude; squawk correction must not erase altitude; altitude correction must not erase squawk
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, turn right heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 5000, right heading 260, correction, right heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, squawk 1200", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintaining 5000, squawk 1201, correction, squawk 1200", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1200, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1200, maintaining 4000, correction, maintaining 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Pilot request/query must not earn affirmative readback credit via fallback path
+        let reqCrossingSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 27", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Request permission to cross runway 27", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+        ]
+        let mappedReqCrossing = SpeakerMapper().applySpeakerMapping(
+            segments: reqCrossingSegs,
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedReqCrossing[0].speaker == SpeakerRole.atc.rawValue)
+        #expect(mappedReqCrossing[1].speaker == SpeakerRole.pilot.rawValue)
+        #expect(calc.calculateReadbackAccuracy(segments: mappedReqCrossing) == 0.0)
 
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
@@ -3265,5 +3301,87 @@ struct PostFlightPipelineTests {
             }
         }
         #expect(try Data(contentsOf: stitchDest) == sentinelData)
+
+        // 10) Bounded-time non-blocking rejection when manifest.json in bundlesDirectory is a FIFO (no fallback transcription, DB preserved)
+        let fifoBundlesRoot = dir.appendingPathComponent("fifo-manifest-bundles", isDirectory: true)
+        let fifoCandidateDir = fifoBundlesRoot.appendingPathComponent("20261207T063000Z_FIFOMANIFEST", isDirectory: true)
+        try FileManager.default.createDirectory(at: fifoCandidateDir, withIntermediateDirectories: true)
+        let fifoManifestPath = fifoCandidateDir.appendingPathComponent("manifest.json").path
+        #expect(fifoManifestPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
+
+        let fifoDiscoveryFlightID = UUID()
+        let fifoSeedSeg = TranscriptSegmentRecord(flightID: fifoDiscoveryFlightID, timestamp: t0, text: "Preserved before FIFO discovery", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let fifoSeedScore = RadioScoreRecord(flightID: fifoDiscoveryFlightID, pipelineID: "on_device", overallScore: 86.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "FIFOSeed")
+        try db.savePostFlightAnalysis(flightID: fifoDiscoveryFlightID, segments: [fifoSeedSeg], radioScore: fifoSeedScore)
+
+        let fifoDiscoveryTranscriber = CallCounterTranscriber(text: "Must never transcribe on FIFO manifest failure")
+        let discoveryStart = ContinuousClock.now
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: fifoDiscoveryFlightID,
+                startedAt: t0,
+                fallbackAudioURL: sealedBundle.chunks[0].fileURL,
+                recordingDB: db,
+                bundlesDirectory: fifoBundlesRoot,
+                chunkTranscriber: fifoDiscoveryTranscriber
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed when manifest.json is a FIFO")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError on FIFO manifest: \(error)")
+                return
+            }
+        }
+        let discoveryElapsed = ContinuousClock.now - discoveryStart
+        #expect(discoveryElapsed < .seconds(5))
+        #expect(await fifoDiscoveryTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: fifoDiscoveryFlightID).map(\.text) == ["Preserved before FIFO discovery"])
+        #expect(try db.radioScore(forFlight: fifoDiscoveryFlightID)?.overallScore == 86.0)
+
+        // 11) Deletion while the FIRST commitCriticalSection entry gate is held cannot resurrect deleted flight data
+        let entryDeleteFlightID = UUID()
+        let edWriter = try FlightBundleWriter(
+            rootDirectory: bundleRoot,
+            flightID: entryDeleteFlightID,
+            sessionID: "20261207T063500Z_ENTRYDEL",
+            source: .iphone,
+            startedAt: t0,
+            timeTrusted: true,
+            hasGPS: false
+        )
+        let edChunker = try ChunkedWAVRecorder(directoryURL: edWriter.bundleURL, chunkDurationSeconds: 1)
+        try await edChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 16_000, amplitude: 750))
+        _ = try await edChunker.finish(at: t0.addingTimeInterval(1))
+        try await edWriter.seal(endedAt: t0.addingTimeInterval(1))
+
+        let entryGateBox = CommitGateBox(targetEntry: 1)
+        let entryDeleteTask = Task.detached {
+            try await PostFlightPipeline.runForFlight(
+                flightID: entryDeleteFlightID,
+                startedAt: t0,
+                fallbackAudioURL: nil,
+                recordingDB: db,
+                bundlesDirectory: bundleRoot,
+                chunkTranscriber: CallCounterTranscriber(text: "Must not resurrect during entry gate"),
+                commitCriticalSection: { _, operation in
+                    try entryGateBox.enterAndRun(operation)
+                }
+            )
+        }
+        await entryGateBox.waitUntilCommitEntered()
+        try db.deleteFlightData(flightID: entryDeleteFlightID)
+        entryGateBox.releaseSemaphore.signal()
+
+        do {
+            _ = try await entryDeleteTask.value
+            Issue.record("Expected RecordingDatabaseError.staleTranscriptRevision when deleted during first entry gate")
+        } catch let error as RecordingDatabase.RecordingDatabaseError {
+            guard case .staleTranscriptRevision = error else {
+                Issue.record("Unexpected RecordingDatabaseError on entry gate delete: \(error)")
+                return
+            }
+        }
+        #expect(try db.transcriptSegments(forFlight: entryDeleteFlightID).isEmpty)
+        #expect(try db.radioScores(forFlight: entryDeleteFlightID).isEmpty)
     }
 }

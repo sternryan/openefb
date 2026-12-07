@@ -105,7 +105,7 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         // Pilot readbacks often start with a standard acknowledgment and repeat ATC clearance words.
         let trimmedLower = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPilotAckOpener = trimmedLower.range(
-            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't)\\b",
+            of: "^(?:roger|wilco|affirm|unable|negative|cannot|can't|will\\s+not|won't|request(?:ing)?)\\b",
             options: .regularExpression
         ) != nil
         if hasPilotAckOpener {

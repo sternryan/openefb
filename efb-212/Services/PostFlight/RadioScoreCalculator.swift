@@ -119,12 +119,29 @@ nonisolated struct RadioScoreCalculator: Sendable {
         )
     }()
 
+    private static let requestOrQueryPrefixRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i)|could\\s+(?:we|i)|may\\s+(?:we|i)|are\\s+we\\s+cleared|am\\s+i\\s+cleared|is\\s+that|confirm|verify|say\\s+again)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let bareRequestOpenerRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?request(?:ing)?\\s*$",
+            options: [.caseInsensitive]
+        )
+    }()
+
     private static let anyAltitudeMentionRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\b(?:flight\\s+level|fl)\\s*\\d{3}\\b|\\b\\d{3,5}\\b", options: [.caseInsensitive])
+        try! NSRegularExpression(
+            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d))",
+            options: [.caseInsensitive]
+        )
     }()
 
     private static let anySquawkMentionRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\b(?:squawk|squawking|transponder)\\s+\\d{4}\\b|\\b\\d{4}\\b", options: [.caseInsensitive])
+        try! NSRegularExpression(pattern: "\\b(?:squawk|squawking|transponder)\\s+\\d{4}(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
 
     static func normalizeRunwayAction(_ raw: String?) -> String? {
@@ -310,6 +327,46 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return false
     }
 
+    private static func isRequestOrQuery(in text: String, matchRange: Range<String.Index>) -> Bool {
+        let prefix = text[..<matchRange.lowerBound]
+        let sentencePrefix: Substring
+        if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+            sentencePrefix = prefix[prefix.index(after: delimIdx)...]
+        } else {
+            sentencePrefix = prefix
+        }
+
+        let localClausePrefix: Substring
+        if let commaIdx = sentencePrefix.lastIndex(of: ",") {
+            localClausePrefix = sentencePrefix[sentencePrefix.index(after: commaIdx)...]
+        } else {
+            localClausePrefix = sentencePrefix
+        }
+
+        let localStr = String(localClausePrefix)
+        let localRange = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
+        if requestOrQueryPrefixRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
+            return true
+        }
+
+        if let lastComma = sentencePrefix.lastIndex(of: ","),
+           refusalContrastPivotRegex.firstMatch(in: localStr, options: [], range: localRange) == nil {
+            let beforeComma = sentencePrefix[..<lastComma]
+            let prevClause: Substring
+            if let prevComma = beforeComma.lastIndex(of: ",") {
+                prevClause = beforeComma[beforeComma.index(after: prevComma)...]
+            } else {
+                prevClause = beforeComma
+            }
+            let prevStr = String(prevClause)
+            let prevRange = NSRange(prevStr.startIndex..<prevStr.endIndex, in: prevStr)
+            if bareRequestOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func filterRetractedMentions<T>(
         _ mentions: [T],
         in text: String,
@@ -318,16 +375,25 @@ nonisolated struct RadioScoreCalculator: Sendable {
     ) -> [T] {
         let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
         let markers = correctionMarkerRegex.matches(in: text, options: [], range: fullRange)
-        guard let lastMarker = markers.last,
-              let markerRange = Range(lastMarker.range, in: text) else {
+        guard !markers.isEmpty else {
             return mentions
         }
-        let markerWord = text[markerRange].lowercased()
-        let afterMarker = String(text[markerRange.upperBound...])
-        if markerWord == "disregard" || hasKindReplacementAfterCorrection(afterMarker) {
-            return mentions.filter { rangeOf($0).lowerBound >= markerRange.upperBound }
+        var active = mentions
+        for i in 0..<markers.count {
+            guard let markerRange = Range(markers[i].range, in: text) else { continue }
+            let markerWord = text[markerRange].lowercased()
+            let nextStart: String.Index
+            if i + 1 < markers.count, let nextRange = Range(markers[i + 1].range, in: text) {
+                nextStart = nextRange.lowerBound
+            } else {
+                nextStart = text.endIndex
+            }
+            let afterSegment = String(text[markerRange.upperBound..<nextStart])
+            if markerWord == "disregard" || hasKindReplacementAfterCorrection(afterSegment) {
+                active = active.filter { rangeOf($0).lowerBound >= markerRange.upperBound }
+            }
         }
-        return mentions
+        return active
     }
 
     private static let decimalTokenRegex: NSRegularExpression = {
@@ -608,12 +674,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     $0.action == expectedAction
                         && $0.designator == expectedDesignator
                         && !isMatchRefused(in: normalizedReply, matchRange: $0.range)
+                        && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
                 }
             }
             return allReplyRunways.contains {
                 $0.designator == token.value
                     && $0.action == nil
                     && !isMatchRefused(in: normalizedReply, matchRange: $0.range)
+                    && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
             }
         case .heading:
             let activeHeadings = filterRetractedMentions(
@@ -624,7 +692,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     !extractPilotHeadingMentions(from: after).isEmpty
                 }
             )
-            let mentions = activeHeadings.filter { !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
+            let mentions = activeHeadings.filter {
+                !isMatchRefused(in: normalizedReply, matchRange: $0.range)
+                    && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
+            }
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2 {
                 let expectedDir = parts[0]
@@ -654,7 +725,11 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     !extractVHFComFrequenciesKHz(from: after).isEmpty
                 }
             )
-            return activeFreqMatches.contains { $0.khz == expectedKHz && !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
+            return activeFreqMatches.contains {
+                $0.khz == expectedKHz
+                    && !isMatchRefused(in: normalizedReply, matchRange: $0.range)
+                    && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
+            }
         case .altitude:
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
@@ -681,7 +756,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 return replacementRegex.firstMatch(in: after, options: [], range: nsRange) != nil
             }
         )
-        return activeMatches.contains { !isMatchRefused(in: normalizedReply, matchRange: $0) }
+        return activeMatches.contains {
+            !isMatchRefused(in: normalizedReply, matchRange: $0)
+                && !isRequestOrQuery(in: normalizedReply, matchRange: $0)
+        }
     }
 
     func calculateReadbackAccuracy(segments: [TranscriptSegmentRecord]) -> Double? {
