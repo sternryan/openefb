@@ -1118,6 +1118,30 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Requesting heading 270, wilco maintain 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
         ]) == 50.0)
 
+        // ATC distance token exclusion: only heading 270 is scorable
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 120 miles, heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Compound trailing confirmation applies across coordinated items in the same sentence
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, maintain 5000, is that correct?", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Question containing "able" ("are we able to...") preserves query state across subsequent comma clause
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Are we able to maintain 5000, heading 270?", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Angle-qualified correction ("280 degrees") retracts prior heading 270
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, correction, 280 degrees", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
         let summary = calc.score(segments: threeFastPairs, ownAircraftTail: "N81234")
         #expect(summary.overallScore != nil && summary.overallScore! > 80.0)
         #expect(summary.pilotSegmentCount == 3)
@@ -3686,22 +3710,64 @@ struct PostFlightPipelineTests {
             }
         }
 
-        @Sendable func cancelAndAwaitBounded(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async -> Bool {
-            task.cancel()
-            return await withTaskGroup(of: Bool.self) { group in
-                group.addTask {
-                    await task.value
-                    return true
+        final class BoundedWaitBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var result: Bool?
+            private var waiter: CheckedContinuation<Bool, Never>?
+
+            func resolve(_ value: Bool) {
+                let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+                    guard result == nil else { return nil }
+                    result = value
+                    let c = waiter
+                    waiter = nil
+                    return c
                 }
-                group.addTask {
-                    try? await Task.sleep(for: timeout)
-                    return false
+                cont?.resume(returning: value)
+            }
+
+            func awaitResult() async -> Bool {
+                await withCheckedContinuation { cont in
+                    let resolved: Bool? = lock.withLock {
+                        if let existing = result {
+                            return existing
+                        }
+                        waiter = cont
+                        return nil
+                    }
+                    if let resolved {
+                        cont.resume(returning: resolved)
+                    }
                 }
-                let first = await group.next() ?? false
-                group.cancelAll()
-                return first
             }
         }
+
+        @Sendable func cancelAndAwaitBounded(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async -> Bool {
+            task.cancel()
+            let box = BoundedWaitBox()
+            Task.detached {
+                await task.value
+                box.resolve(true)
+            }
+            let timerTask = Task.detached {
+                try? await Task.sleep(for: timeout)
+                box.resolve(false)
+            }
+            let completed = await box.awaitResult()
+            timerTask.cancel()
+            return completed
+        }
+
+        // Verify cancelAndAwaitBounded returns false without hanging when a task is parked at a gate
+        let stallGate = AsyncStageGate()
+        let stalledTask = Task<Void, Never> {
+            await stallGate.recordStagedRoot(dir)
+        }
+        #expect(await stallGate.waitEntered() == true)
+        let timedOutOnStall = await cancelAndAwaitBounded(stalledTask, timeout: .milliseconds(50))
+        #expect(timedOutOnStall == false)
+        await stallGate.release()
+        await stalledTask.value
 
         let stageGate = AsyncStageGate()
         let cancelRecordID = UUID()
@@ -4045,17 +4111,54 @@ struct PostFlightPipelineTests {
         #expect(await MainActor.run { missingAudioVM.replayEngine.activeAudioURL } == nil)
         #expect(await MainActor.run { missingAudioVM.replayEngine.trackPointCount } == 1)
 
+        let missingAudioURL = prodRecordings.appendingPathComponent("deleted-optional-audio.wav")
+        try await MainActor.run {
+            let directMissingEngine = ReplayEngine()
+            try directMissingEngine.loadFlight(
+                flightID: missingAudioFlightID,
+                recordingDB: db,
+                audioURL: missingAudioURL,
+                trustedAudioRoot: prodRecordings
+            )
+            #expect(directMissingEngine.activeAudioURL == nil)
+            #expect(directMissingEngine.trackPointCount == 1)
+            directMissingEngine.cleanup()
+        }
+
         let danglingLink = prodRecordings.appendingPathComponent("dangling-replay-link.wav")
         try FileManager.default.createSymbolicLink(
             at: danglingLink,
             withDestinationURL: dir.appendingPathComponent("nonexistent-symlink-target.wav")
         )
-        #expect(throws: FlightBundleError.self) {
+        do {
             _ = try ReplayViewModel.stageTrustedAudio(
                 storedPath: "efb-212/recordings/dangling-replay-link.wav",
                 recordingsRoot: prodRecordings,
                 appSupportRoot: prodAppSupport
             )
+            Issue.record("Expected FlightBundleError.invalidManifest for dangling symlink")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Expected .invalidManifest for dangling symlink, got \(error)")
+                return
+            }
+        }
+        do {
+            try await MainActor.run {
+                let directDanglingEngine = ReplayEngine()
+                try directDanglingEngine.loadFlight(
+                    flightID: missingAudioFlightID,
+                    recordingDB: db,
+                    audioURL: danglingLink,
+                    trustedAudioRoot: prodRecordings
+                )
+            }
+            Issue.record("Expected FlightBundleError.invalidManifest in ReplayEngine.loadFlight(audioURL:) for dangling symlink")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Expected .invalidManifest from ReplayEngine for dangling symlink, got \(error)")
+                return
+            }
         }
         let danglingVM = await MainActor.run { ReplayViewModel() }
         let danglingRecord = await MainActor.run { () -> SchemaV1.FlightRecord in

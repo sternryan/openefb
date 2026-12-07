@@ -92,25 +92,26 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let refusalCorrectionResetRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:but|however|instead|request(?:ing)?|affirmative|wilco|roger|able)\\b",
+            pattern: "\\b(?:but|however|instead|request(?:ing)?|affirmative|wilco|roger)\\b|(?<!\\bnot\\s)(?<!\\bwe\\s)(?<!\\bi\\s)(?<!\\byou\\s)\\bable\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let queryCorrectionResetRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:but|however|instead|affirmative|wilco|roger|able|disregard)\\b",
+            pattern: "\\b(?:but|however|instead|affirmative|wilco|roger|disregard)\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let commaTrailingConfirmationQuestionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^\\s*,\\s*(?:(?:is\\s+(?:that|this|it)\\s+)?(?:correct|right|affirmative)|confirm(?:ed)?|verify|correct|right|say\\s+again)\\s*\\?",
+            pattern: ",\\s*(?:(?:is\\s+(?:that|this|it)\\s+)?(?:correct|right|affirmative)|confirm(?:ed)?|verify|correct|right|say\\s+again)\\s*\\?\\s*$",
             options: [.caseInsensitive]
         )
     }()
 
+    private static let nonHeadingUnitPattern = "(?:knots|kts|kt|mach|miles|nm|minutes|min|seconds|sec)"
     private static let nonAltitudeUnitPattern = "(?:knots|kts|kt|degrees|deg|mach|miles|nm|minutes|min|seconds|sec)"
 
     private static let commaTrailingRefusalRegex: NSRegularExpression = {
@@ -165,7 +166,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let bareNumericPostCorrectionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)",
+            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*\(nonHeadingUnitPattern)\\b)",
             options: [.caseInsensitive]
         )
     }()
@@ -516,13 +517,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
 
         let suffix = text[matchRange.upperBound...]
-        let suffixStr = String(suffix)
-        let suffixNS = NSRange(suffixStr.startIndex..<suffixStr.endIndex, in: suffixStr)
-        if commaTrailingConfirmationQuestionRegex.firstMatch(in: suffixStr, options: [], range: suffixNS) != nil {
+        let searchEnd = firstSentenceDelimiterIndex(in: suffix) ?? suffix.endIndex
+        let sentenceSuffix = searchEnd < suffix.endIndex ? suffix[...searchEnd] : suffix
+        let sentenceSuffixStr = String(sentenceSuffix)
+        let sentenceSuffixNS = NSRange(sentenceSuffixStr.startIndex..<sentenceSuffixStr.endIndex, in: sentenceSuffixStr)
+        if commaTrailingConfirmationQuestionRegex.firstMatch(in: sentenceSuffixStr, options: [], range: sentenceSuffixNS) != nil {
             return true
         }
-
-        let searchEnd = firstSentenceDelimiterIndex(in: suffix) ?? suffix.endIndex
         var sIdx = suffix.startIndex
         while sIdx < searchEnd {
             if suffix[sIdx] == "," {
@@ -914,7 +915,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
     private static let clearanceTokenRegexes: [(kind: ClearanceToken.Kind, regex: NSRegularExpression)] = {
         let defs: [(ClearanceToken.Kind, String)] = [
             (.squawk, "\\bsquawk\\s+(\\d{4})(?![0-9a-z]|\\.\\d)"),
-            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+((?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)"),
+            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+((?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)"),
         ]
         return defs.compactMap { kind, pat in
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }

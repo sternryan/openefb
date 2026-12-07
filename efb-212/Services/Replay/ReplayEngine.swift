@@ -111,11 +111,15 @@ final class ReplayEngine {
     ) throws {
         let staged: StagedAudioFile?
         if let audioURL {
-            staged = try FlightBundleReader.stageRegularFile(
-                from: audioURL,
-                trustedRoot: trustedAudioRoot,
-                fileNamePrefix: "replay-audio"
-            )
+            do {
+                staged = try FlightBundleReader.stageRegularFile(
+                    from: audioURL,
+                    trustedRoot: trustedAudioRoot,
+                    fileNamePrefix: "replay-audio"
+                )
+            } catch FlightBundleError.audioFileNotFound {
+                staged = nil
+            }
         } else {
             staged = nil
         }
