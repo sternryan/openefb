@@ -53,7 +53,7 @@ struct TrackPointRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
 
 // MARK: - Transcript Segment Record
 
-struct TranscriptSegmentRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
+nonisolated struct TranscriptSegmentRecord: Codable, FetchableRecord, PersistableRecord, Sendable, Equatable {
     static let databaseTableName = "transcript_segments"
 
     let id: UUID
@@ -64,6 +64,7 @@ struct TranscriptSegmentRecord: Codable, FetchableRecord, PersistableRecord, Sen
     let audioStartTime: TimeInterval
     let audioEndTime: TimeInterval
     let flightPhase: String        // FlightPhaseType raw value
+    let speaker: String?           // SpeakerRole raw value ("pilot", "atc", etc.)
 
     nonisolated init(
         id: UUID = UUID(),
@@ -73,7 +74,8 @@ struct TranscriptSegmentRecord: Codable, FetchableRecord, PersistableRecord, Sen
         confidence: Double,
         audioStartTime: TimeInterval,
         audioEndTime: TimeInterval,
-        flightPhase: String
+        flightPhase: String,
+        speaker: String? = nil
     ) {
         self.id = id
         self.flightID = flightID
@@ -83,6 +85,7 @@ struct TranscriptSegmentRecord: Codable, FetchableRecord, PersistableRecord, Sen
         self.audioStartTime = audioStartTime
         self.audioEndTime = audioEndTime
         self.flightPhase = flightPhase
+        self.speaker = speaker
     }
 }
 
@@ -141,6 +144,56 @@ nonisolated struct BundleEventDBRecord: Codable, FetchableRecord, PersistableRec
         self.timestamp = timestamp
         self.eventType = eventType
         self.detail = detail
+    }
+}
+
+// MARK: - Radio Score Record
+
+nonisolated struct RadioScoreRecord: Codable, FetchableRecord, PersistableRecord, Sendable, Equatable {
+    static let databaseTableName = "radio_scores"
+
+    let id: UUID
+    let flightID: UUID
+    let pipelineID: String
+    let overallScore: Double?
+    let brevityScore: Double?
+    let phraseologyScore: Double?
+    let readbackScore: Double?
+    let responseLatencyScore: Double?
+    let segmentCount: Int
+    let pilotSegmentCount: Int
+    let atcSegmentCount: Int
+    let diarizationProvider: String
+    let createdAt: Date
+
+    nonisolated init(
+        id: UUID = UUID(),
+        flightID: UUID,
+        pipelineID: String = "on_device",
+        overallScore: Double?,
+        brevityScore: Double?,
+        phraseologyScore: Double?,
+        readbackScore: Double?,
+        responseLatencyScore: Double?,
+        segmentCount: Int,
+        pilotSegmentCount: Int,
+        atcSegmentCount: Int,
+        diarizationProvider: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.flightID = flightID
+        self.pipelineID = pipelineID
+        self.overallScore = overallScore
+        self.brevityScore = brevityScore
+        self.phraseologyScore = phraseologyScore
+        self.readbackScore = readbackScore
+        self.responseLatencyScore = responseLatencyScore
+        self.segmentCount = segmentCount
+        self.pilotSegmentCount = pilotSegmentCount
+        self.atcSegmentCount = atcSegmentCount
+        self.diarizationProvider = diarizationProvider
+        self.createdAt = createdAt
     }
 }
 
@@ -256,6 +309,28 @@ final class RecordingDatabase: @unchecked Sendable {
                 """)
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_bundle_events_flight ON bundle_events(flightID)")
         }
+        // v4: Add speaker attribution column to transcript_segments and radio_scores table
+        migrator.registerMigration("v4_speaker_and_radio_scores") { db in
+            try db.execute(sql: "ALTER TABLE transcript_segments ADD COLUMN speaker TEXT")
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS radio_scores (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    pipelineID TEXT NOT NULL,
+                    overallScore REAL,
+                    brevityScore REAL,
+                    phraseologyScore REAL,
+                    readbackScore REAL,
+                    responseLatencyScore REAL,
+                    segmentCount INTEGER NOT NULL,
+                    pilotSegmentCount INTEGER NOT NULL,
+                    atcSegmentCount INTEGER NOT NULL,
+                    diarizationProvider TEXT NOT NULL,
+                    createdAt REAL NOT NULL
+                )
+                """)
+            try db.execute(sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_radio_scores_flight_pipeline ON radio_scores(flightID, pipelineID)")
+        }
         try migrator.migrate(dbPool)
     }
 
@@ -293,6 +368,49 @@ final class RecordingDatabase: @unchecked Sendable {
             try TranscriptSegmentRecord
                 .filter(Column("flightID") == flightID)
                 .order(Column("timestamp"))
+                .fetchAll(db)
+        }
+    }
+
+    /// Atomically replace all transcript segments for a flight.
+    nonisolated func replaceTranscriptSegments(forFlight flightID: UUID, segments: [TranscriptSegmentRecord]) throws {
+        for seg in segments where seg.flightID != flightID {
+            throw RecordingDatabaseError.flightIDMismatch(expected: flightID, actual: seg.flightID, table: "transcript_segments")
+        }
+        try dbPool.write { db in
+            try db.execute(sql: "DELETE FROM transcript_segments WHERE flightID = ?", arguments: [flightID])
+            for seg in segments {
+                try seg.insert(db)
+            }
+        }
+    }
+
+    // MARK: - Radio Score CRUD
+
+    /// Atomically save or replace the radio technique score for a flight and pipeline.
+    nonisolated func saveRadioScore(_ record: RadioScoreRecord) throws {
+        try dbPool.write { db in
+            try db.execute(
+                sql: "DELETE FROM radio_scores WHERE flightID = ? AND pipelineID = ?",
+                arguments: [record.flightID, record.pipelineID]
+            )
+            try record.insert(db)
+        }
+    }
+
+    nonisolated func radioScore(forFlight flightID: UUID, pipelineID: String = "on_device") throws -> RadioScoreRecord? {
+        try dbPool.read { db in
+            try RadioScoreRecord
+                .filter(Column("flightID") == flightID && Column("pipelineID") == pipelineID)
+                .fetchOne(db)
+        }
+    }
+
+    nonisolated func radioScores(forFlight flightID: UUID) throws -> [RadioScoreRecord] {
+        try dbPool.read { db in
+            try RadioScoreRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("createdAt").desc)
                 .fetchAll(db)
         }
     }
@@ -443,6 +561,7 @@ final class RecordingDatabase: @unchecked Sendable {
             try db.execute(sql: "DELETE FROM transcript_segments WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM phase_markers WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM bundle_events WHERE flightID = ?", arguments: [flightID])
+            try db.execute(sql: "DELETE FROM radio_scores WHERE flightID = ?", arguments: [flightID])
         }
     }
 }

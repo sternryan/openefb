@@ -94,10 +94,10 @@ final class ReplayEngine {
         transcriptSegments = try recordingDB.transcriptSegments(forFlight: flightID)
         phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
 
-        // Set recording start time from first track point
-        recordingStartTime = trackPoints.first?.timestamp ?? Date()
+        // Set recording start time from first track point or first transcript segment
+        recordingStartTime = trackPoints.first?.timestamp ?? transcriptSegments.first?.timestamp ?? Date()
 
-        // Compute total duration from first/last track point timestamps
+        // Compute total duration from first/last track point timestamps (fallback to audio duration below)
         if let first = trackPoints.first, let last = trackPoints.last {
             totalDuration = last.timestamp.timeIntervalSince(first.timestamp)
         } else {
@@ -113,6 +113,12 @@ final class ReplayEngine {
             player.enableRate = true
             player.prepareToPlay()
             audioPlayer = player
+            if totalDuration <= 0, player.duration > 0 {
+                totalDuration = player.duration
+            }
+        }
+        if totalDuration <= 0, let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
+            totalDuration = maxEnd
         }
 
         // Reset position and update derived state

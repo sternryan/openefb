@@ -42,12 +42,14 @@ struct FlightSummaryBuilder {
         let phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
         let trackPoints = try recordingDB.trackPoints(forFlight: flightID)
         let transcripts = try recordingDB.transcriptSegments(forFlight: flightID)
+        let radioScore = try? recordingDB.radioScore(forFlight: flightID)
 
         return buildPrompt(
             trackPoints: trackPoints,
             transcriptSegments: transcripts,
             phaseMarkers: phaseMarkers,
-            metadata: metadata
+            metadata: metadata,
+            radioScore: radioScore
         )
     }
 
@@ -59,10 +61,16 @@ struct FlightSummaryBuilder {
         trackPoints: [TrackPointRecord],
         transcriptSegments: [TranscriptSegmentRecord],
         phaseMarkers: [PhaseMarkerRecord],
-        metadata: FlightMetadata
+        metadata: FlightMetadata,
+        radioScore: RadioScoreRecord? = nil
     ) -> String {
         // Build metadata header, truncate to budget
         var metadataHeader = metadata.description
+        if let radioScore, let overall = radioScore.overallScore {
+            let fmt: (Double?) -> String = { $0.map { "\(Int($0.rounded()))" } ?? "N/A" }
+            let scoreLine = "\nRadio Technique: Overall \(Int(overall.rounded()))/100 (Brevity \(fmt(radioScore.brevityScore)), Phraseology \(fmt(radioScore.phraseologyScore)), Readback \(fmt(radioScore.readbackScore)), Latency \(fmt(radioScore.responseLatencyScore)))"
+            metadataHeader += scoreLine
+        }
         if metadataHeader.count > metadataCharBudget {
             metadataHeader = String(metadataHeader.prefix(metadataCharBudget - 3)) + "..."
         }
@@ -95,7 +103,7 @@ struct FlightSummaryBuilder {
             let trimPerPhase = phaseSummaries.isEmpty ? 0 : (overhead / phaseSummaries.count) + 1
             let newBudget = max(100, perPhaseCharBudget - trimPerPhase)
 
-            phaseSummaries = phaseMarkers.enumerated().map { index, phase in
+            phaseSummaries = phaseMarkers.enumerated().map { _, phase in
                 let phasePoints = trackPoints.filter { point in
                     point.timestamp >= phase.startTimestamp &&
                     (phase.endTimestamp == nil || point.timestamp <= phase.endTimestamp!)
@@ -116,6 +124,9 @@ struct FlightSummaryBuilder {
             }
 
             prompt = "Analyze this flight and provide a structured debrief.\n\nFlight: \(metadataHeader)\n\n\(phaseSummaries.joined(separator: "\n\n"))"
+            if prompt.count > maxSummaryChars {
+                prompt = String(prompt.prefix(maxSummaryChars))
+            }
         }
 
         return prompt
@@ -165,7 +176,14 @@ struct FlightSummaryBuilder {
             .filter { !$0.text.hasPrefix("[INTERRUPTION:") }
             .sorted { $0.confidence > $1.confidence }
             .prefix(3)
-            .map(\.text)
+            .map { seg -> String in
+                if let rawSpeaker = seg.speaker,
+                   let role = SpeakerRole(rawValue: rawSpeaker),
+                   role != .unknown {
+                    return "[\(role.displayName.uppercased())] \(seg.text)"
+                }
+                return seg.text
+            }
 
         var summary = "[\(phase.phase.uppercased())] Duration: \(Int(duration))s, Avg Alt: \(Int(avgAlt))ft, Avg GS: \(Int(avgSpeed))kts"
 

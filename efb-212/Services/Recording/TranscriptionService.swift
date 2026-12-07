@@ -12,6 +12,7 @@
 
 import Foundation
 import AVFoundation
+import CoreMedia
 import Speech
 import os
 
@@ -21,6 +22,168 @@ import os
 struct AudioBufferInput: Sendable {
     let buffer: AVAudioPCMBuffer
     let time: AVAudioTime
+}
+
+/// Raw transcribed segment within a single audio file before vocabulary normalization
+/// or flight-timeline offset mapping.
+nonisolated struct RawChunkTranscriptSegment: Sendable, Equatable {
+    let text: String
+    let confidence: Double
+    let startOffset: TimeInterval
+    let endOffset: TimeInterval
+}
+
+/// Strategy interface for batch transcribing one audio file on device (or in tests).
+nonisolated protocol ChunkAudioTranscriber: Sendable {
+    func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment]
+}
+
+/// Default on-device batch chunk transcriber using iOS 26 SpeechAnalyzer with SFSpeechRecognizer fallback.
+nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
+    private let aviationContextualStrings = [
+        "november", "niner", "squawk", "atis", "metar", "pirep",
+        "runway", "taxiway", "cleared", "roger", "wilco", "unable",
+        "approach", "departure", "tower", "ground", "center", "unicom",
+        "altitude", "heading", "flight level", "maintain", "descend", "climb",
+    ]
+
+    func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
+        if #available(iOS 26.0, *) {
+            let installedLocales = await SpeechTranscriber.installedLocales
+            if installedLocales.contains(locale) {
+                return try await transcribeWithSpeechAnalyzer(at: audioURL, locale: locale)
+            }
+        }
+        return try await transcribeWithSFSpeechRecognizer(at: audioURL, locale: locale)
+    }
+
+    @available(iOS 26.0, *)
+    private func transcribeWithSpeechAnalyzer(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
+        let transcriber = SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            reportingOptions: [],
+            attributeOptions: [.audioTimeRange]
+        )
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+        let audioFile = try AVAudioFile(forReading: audioURL)
+        let sourceFormat = audioFile.processingFormat
+
+        let converter: AVAudioConverter? = {
+            guard let targetFormat, targetFormat != sourceFormat else { return nil }
+            return AVAudioConverter(from: sourceFormat, to: targetFormat)
+        }()
+
+        let (inputStream, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let collector = Task<[RawChunkTranscriptSegment], Error> {
+            var collected: [RawChunkTranscriptSegment] = []
+            for try await result in transcriber.results {
+                try Task.checkCancellation()
+                guard result.isFinal else { continue }
+                let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let startSec = max(0, result.range.start.seconds)
+                let endSec = max(startSec, result.range.end.seconds)
+                collected.append(
+                    RawChunkTranscriptSegment(
+                        text: text,
+                        confidence: 0.9,
+                        startOffset: startSec.isFinite ? startSec : 0,
+                        endOffset: endSec.isFinite ? endSec : 0
+                    )
+                )
+            }
+            return collected
+        }
+
+        let feeder = Task {
+            let chunkFrames: AVAudioFrameCount = max(1024, AVAudioFrameCount(sourceFormat.sampleRate))
+            while audioFile.framePosition < audioFile.length {
+                try Task.checkCancellation()
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: chunkFrames) else { break }
+                try audioFile.read(into: buffer)
+                if buffer.frameLength == 0 { break }
+                if let converter, let targetFormat {
+                    let ratio = targetFormat.sampleRate / max(1, sourceFormat.sampleRate)
+                    let outCap = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+                    if let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) {
+                        var err: NSError?
+                        var didSupply = false
+                        converter.convert(to: converted, error: &err) { _, status in
+                            if didSupply {
+                                status.pointee = .noDataNow
+                                return nil
+                            }
+                            didSupply = true
+                            status.pointee = .haveData
+                            return buffer
+                        }
+                        if err == nil && converted.frameLength > 0 {
+                            inputContinuation.yield(AnalyzerInput(buffer: converted))
+                        }
+                    }
+                } else {
+                    inputContinuation.yield(AnalyzerInput(buffer: buffer))
+                }
+            }
+            inputContinuation.finish()
+        }
+
+        do {
+            try await analyzer.analyzeSequence(inputStream)
+            _ = try await feeder.value
+            return try await collector.value
+        } catch {
+            feeder.cancel()
+            collector.cancel()
+            throw error
+        }
+    }
+
+    private func transcribeWithSFSpeechRecognizer(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            throw EFBError.transcriptionUnavailable
+        }
+        let request = SFSpeechURLRecognitionRequest(url: audioURL)
+        request.shouldReportPartialResults = false
+        request.requiresOnDeviceRecognition = true
+        request.contextualStrings = aviationContextualStrings
+        request.addsPunctuation = true
+
+        return try await withCheckedThrowingContinuation { cont in
+            var didResume = false
+            _ = recognizer.recognitionTask(with: request) { result, error in
+                if didResume { return }
+                if let error {
+                    didResume = true
+                    cont.resume(throwing: error)
+                    return
+                }
+                guard let result, result.isFinal else { return }
+                didResume = true
+                let best = result.bestTranscription
+                let text = best.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    cont.resume(returning: [])
+                    return
+                }
+                let start = best.segments.first?.timestamp ?? 0
+                let end = best.segments.last.map { $0.timestamp + $0.duration } ?? start
+                let avgConf: Double = best.segments.isEmpty
+                    ? 0.0
+                    : best.segments.map { Double($0.confidence) }.reduce(0, +) / Double(best.segments.count)
+                cont.resume(returning: [
+                    RawChunkTranscriptSegment(
+                        text: text,
+                        confidence: avgConf,
+                        startOffset: start,
+                        endOffset: max(start, end)
+                    )
+                ])
+            }
+        }
+    }
 }
 
 // MARK: - Transcription Engine Selection
@@ -342,5 +505,119 @@ actor TranscriptionService: TranscriptionServiceProtocol {
                 onTranscriptUpdate?(displayItem)
             }
         }
+    }
+
+    // MARK: - Batch Post-Flight Transcription
+
+    private func resolvePhase(at timestamp: Date, in markers: [PhaseMarkerRecord]) -> FlightPhaseType {
+        for marker in markers {
+            let afterStart = timestamp >= marker.startTimestamp
+            let beforeEnd = marker.endTimestamp.map { timestamp <= $0 } ?? true
+            if afterStart && beforeEnd, let phase = FlightPhaseType(rawValue: marker.phase) {
+                return phase
+            }
+        }
+        return .cruise
+    }
+
+    private func buildNormalizedSegments(
+        rawSegments: [RawChunkTranscriptSegment],
+        flightID: UUID,
+        chunkOffsetSeconds: TimeInterval,
+        flightStartedAt: Date,
+        phaseMarkers: [PhaseMarkerRecord]
+    ) -> [TranscriptSegmentRecord] {
+        var built: [TranscriptSegmentRecord] = []
+        for raw in rawSegments {
+            let normalizedText = vocabularyProcessor.process(raw.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalizedText.isEmpty else { continue }
+            let startSec = chunkOffsetSeconds + max(0, raw.startOffset)
+            let endSec = max(startSec, chunkOffsetSeconds + max(0, raw.endOffset))
+            let ts = flightStartedAt.addingTimeInterval(startSec)
+            let phase = resolvePhase(at: ts, in: phaseMarkers)
+            built.append(
+                TranscriptSegmentRecord(
+                    flightID: flightID,
+                    timestamp: ts,
+                    text: normalizedText,
+                    confidence: raw.confidence,
+                    audioStartTime: startSec,
+                    audioEndTime: endSec,
+                    flightPhase: phase.rawValue
+                )
+            )
+        }
+        return built
+    }
+
+    /// Sequentially transcribe all sealed WAV chunks in a Capture Bundle v1, map chunk offsets
+    /// onto flight timeline timestamps and phases, and atomically persist segments to GRDB.
+    @discardableResult
+    func transcribeBundle(
+        _ bundle: LoadedFlightBundle,
+        phaseMarkers: [PhaseMarkerRecord] = [],
+        locale: Locale = Locale(identifier: "en-US"),
+        chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> [TranscriptSegmentRecord] {
+        let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
+        let flightID = bundle.manifest.flightID
+        let flightStart = BundleFormatting.parseUTC(bundle.manifest.startedAtUTC) ?? Date()
+        let resolvedMarkers = phaseMarkers.isEmpty ? bundle.phaseMarkers : phaseMarkers
+        let chunks = bundle.chunks.sorted { $0.fileName < $1.fileName }
+        let sampleRate = Double(max(1, bundle.audioProtocol.rate))
+
+        var allSegments: [TranscriptSegmentRecord] = []
+        var cumulativeOffset: TimeInterval = 0
+
+        for (idx, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let raw = try await transcriber.transcribeChunk(at: chunk.fileURL, locale: locale)
+            let chunkSegments = buildNormalizedSegments(
+                rawSegments: raw,
+                flightID: flightID,
+                chunkOffsetSeconds: cumulativeOffset,
+                flightStartedAt: flightStart,
+                phaseMarkers: resolvedMarkers
+            )
+            allSegments.append(contentsOf: chunkSegments)
+
+            let chunkDuration: TimeInterval
+            if chunk.frames > 0 {
+                chunkDuration = Double(chunk.frames) / sampleRate
+            } else if let receipt = chunk.receipt, receipt.frames > 0 {
+                chunkDuration = Double(receipt.frames) / sampleRate
+            } else {
+                chunkDuration = Double(bundle.audioProtocol.chunkS)
+            }
+            cumulativeOffset += max(0, chunkDuration)
+            onProgress?(Double(idx + 1) / Double(max(1, chunks.count)))
+        }
+
+        try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: allSegments)
+        return allSegments
+    }
+
+    /// Batch transcribe a standalone local WAV/M4A file for a flight and persist segments to GRDB.
+    @discardableResult
+    func transcribeAudioFile(
+        flightID: UUID,
+        audioURL: URL,
+        startedAt: Date,
+        phaseMarkers: [PhaseMarkerRecord] = [],
+        locale: Locale = Locale(identifier: "en-US"),
+        chunkTranscriber: (any ChunkAudioTranscriber)? = nil
+    ) async throws -> [TranscriptSegmentRecord] {
+        let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
+        let raw = try await transcriber.transcribeChunk(at: audioURL, locale: locale)
+        let segments = buildNormalizedSegments(
+            rawSegments: raw,
+            flightID: flightID,
+            chunkOffsetSeconds: 0,
+            flightStartedAt: startedAt,
+            phaseMarkers: phaseMarkers
+        )
+        try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: segments)
+        return segments
     }
 }

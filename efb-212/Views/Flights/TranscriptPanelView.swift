@@ -125,10 +125,24 @@ private struct TranscriptSegmentRow: View {
                     .font(isActive ? .caption.bold() : .caption)
                     .foregroundStyle(isActive ? .primary : .secondary)
 
-                // Flight phase badge
-                Text(segment.flightPhase.capitalized)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                // Speaker attribution pill + flight phase badge
+                HStack(spacing: 6) {
+                    if let rawSpeaker = segment.speaker,
+                       let role = SpeakerRole(rawValue: rawSpeaker),
+                       role != .unknown {
+                        Text(role.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(speakerColor(for: role).opacity(0.15))
+                            .foregroundStyle(speakerColor(for: role))
+                            .clipShape(Capsule())
+                    }
+
+                    Text(segment.flightPhase.capitalized)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
         }
         .padding(.vertical, 4)
@@ -138,5 +152,15 @@ private struct TranscriptSegmentRow: View {
                 .fill(isActive ? Color.blue.opacity(0.15) : Color.clear)
         )
         .animation(.easeInOut(duration: 0.2), value: isActive)
+    }
+
+    private func speakerColor(for role: SpeakerRole) -> Color {
+        switch role {
+        case .pilot: return .blue
+        case .atc: return .orange
+        case .copilot: return .teal
+        case .other: return .secondary
+        case .unknown: return .secondary
+        }
     }
 }

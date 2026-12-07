@@ -13,7 +13,13 @@ import SwiftData
 struct FlightDetailView: View {
     let flightRecord: SchemaV1.FlightRecord
     @Environment(AppState.self) private var appState
+    @Environment(\.modelContext) private var modelContext
     @State private var debriefEngine = DebriefEngine()
+    @State private var radioScore: RadioScoreRecord?
+    @State private var isRunningAnalysis = false
+    @State private var analysisProgress: Double = 0
+    @State private var analysisStatusNote: String?
+    @State private var analysisError: String?
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -40,6 +46,11 @@ struct FlightDetailView: View {
 
                 Divider()
 
+                // MARK: - Post-Flight Analysis & Radio Score
+                postFlightAnalysisSection
+
+                Divider()
+
                 // MARK: - AI Debrief Section
                 debriefSection
             }
@@ -47,6 +58,7 @@ struct FlightDetailView: View {
         }
         .navigationTitle("Flight Details")
         .onAppear {
+            loadSavedRadioScore()
             debriefEngine.checkAvailability()
             if debriefEngine.availabilityStatus == .available {
                 debriefEngine.prewarm()
@@ -132,7 +144,8 @@ struct FlightDetailView: View {
                 Label("Stop the current recording to replay a flight", systemImage: "exclamationmark.triangle")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if flightRecord.trackPointCount > 0 {
+            } else if (flightRecord.trackPointCount > 0 || flightRecord.audioFileURL != nil),
+                      !appState.isFlightQuarantined(flightRecord.id) {
                 NavigationLink {
                     ReplayView(flightRecord: flightRecord)
                 } label: {
@@ -153,10 +166,155 @@ struct FlightDetailView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Label("No track data available for replay", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                Label("No track or audio data available for replay", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    // MARK: - Post-Flight Analysis & Radio Score
+
+    @ViewBuilder
+    private var postFlightAnalysisSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Post-Flight Analysis & Radio Score", systemImage: "waveform.and.magnifyingglass")
+                .font(.headline)
+
+            if let score = radioScore {
+                HStack {
+                    Text("Overall Radio Score")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(score.overallScore.map { "\(Int($0.rounded())) / 100" } ?? "—")
+                        .font(.title3.bold().monospacedDigit())
+                }
+
+                HStack(spacing: 12) {
+                    scoreMetricCard(title: "Brevity", value: score.brevityScore)
+                    scoreMetricCard(title: "Phraseology", value: score.phraseologyScore)
+                    scoreMetricCard(title: "Readback", value: score.readbackScore)
+                    scoreMetricCard(title: "Latency", value: score.responseLatencyScore)
+                }
+
+                Text("Speakers: \(score.pilotSegmentCount) pilot, \(score.atcSegmentCount) ATC (\(score.diarizationProvider))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Run offline on-device transcription, speaker diarization attribution, and radio technique scoring.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if isRunningAnalysis {
+                ProgressView(value: analysisProgress) {
+                    Text("Analyzing flight audio…")
+                        .font(.caption)
+                }
+            }
+
+            if let note = analysisStatusNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let err = analysisError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            Button {
+                Task { await runOnDevicePostFlightAnalysis() }
+            } label: {
+                Label(radioScore == nil ? "Run On-Device Analysis" : "Re-run On-Device Analysis", systemImage: "cpu")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(
+                isRunningAnalysis
+                    || appState.recordingStatus != .idle
+                    || appState.isFlightQuarantined(flightRecord.id)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func scoreMetricCard(title: String, value: Double?) -> some View {
+        VStack(spacing: 4) {
+            Text(value.map { "\(Int($0.rounded()))" } ?? "—")
+                .font(.subheadline.bold().monospacedDigit())
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary))
+    }
+
+    private func loadSavedRadioScore() {
+        guard let db = appState.getOrCreateRecordingDatabase() else { return }
+        radioScore = try? db.radioScore(forFlight: flightRecord.id)
+    }
+
+    private func runOnDevicePostFlightAnalysis() async {
+        guard !appState.isFlightQuarantined(flightRecord.id) else {
+            analysisError = "Analysis is blocked while recovery quarantine is active."
+            return
+        }
+        guard let db = appState.getOrCreateRecordingDatabase() else {
+            analysisError = "Recording database is unavailable."
+            return
+        }
+
+        isRunningAnalysis = true
+        analysisProgress = 0
+        analysisError = nil
+        analysisStatusNote = nil
+        defer { isRunningAnalysis = false }
+
+        do {
+            let result: PostFlightPipelineResult
+            if let bundle = PostFlightPipeline.locateSealedBundle(forFlightID: flightRecord.id) {
+                let trustedAudio = ReplayViewModel.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL)
+                result = try await PostFlightPipeline.run(
+                    bundle: bundle,
+                    recordingDB: db,
+                    audioURLForDiarization: trustedAudio,
+                    ownAircraftTail: flightRecord.aircraftProfileID,
+                    onProgress: { frac in
+                        Task { @MainActor in analysisProgress = frac }
+                    }
+                )
+            } else if let trustedAudio = ReplayViewModel.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL) {
+                result = try await PostFlightPipeline.runOnAudioFile(
+                    flightID: flightRecord.id,
+                    audioURL: trustedAudio,
+                    startedAt: flightRecord.startDate,
+                    ownAircraftTail: flightRecord.aircraftProfileID,
+                    recordingDB: db,
+                    onProgress: { frac in
+                        Task { @MainActor in analysisProgress = frac }
+                    }
+                )
+            } else {
+                analysisError = "No verified sealed flight bundle or local audio file is available."
+                return
+            }
+
+            flightRecord.transcriptSegmentCount = result.segments.count
+            try? modelContext.save()
+            radioScore = result.radioScoreRecord
+            if result.usedDiarizationFallback {
+                analysisStatusNote = "Completed using text-based speaker classification (no diarization model weights bundled)."
+            } else {
+                analysisStatusNote = "Completed on-device analysis (\(result.segments.count) segments)."
+            }
+        } catch {
+            analysisError = error.localizedDescription
         }
     }
 
