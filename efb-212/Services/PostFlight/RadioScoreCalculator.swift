@@ -147,6 +147,20 @@ nonisolated struct RadioScoreCalculator: Sendable {
         try! NSRegularExpression(pattern: "^\\s*(?:or|nor)\\b", options: [.caseInsensitive])
     }()
 
+    private static let bareRequestOpenerRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?request(?:ing)?\\s*$",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let imperativeInstructionOpenerRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*(?:contact|monitor|cleared\\s+(?:for|to)|hold\\s+short|line\\s+up\\s+and\\s+wait|cross\\s+(?:runway|rwy)|squawk|expect|proceed|advise|report)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
     private static let requestOrQueryPrefixRegex: NSRegularExpression = {
         try! NSRegularExpression(
             pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i|you)|could\\s+(?:we|i|you)|may\\s+(?:we|i)|are\\s+(?:we|you)|am\\s+i|were\\s+we|was\\s+i|will\\s+you|would\\s+you|is\\s+that|do\\s+you\\s+(?:want|have|copy|accept)|should\\s+(?:we|i)|confirm|verify|say\\s+again)\\b",
@@ -396,9 +410,22 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
         let localStr = String(localClausePrefix)
         let localRange = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
-        if refusalPhraseRegex.firstMatch(in: localStr, options: [], range: localRange) != nil
-            || trailingNegationWordRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
-            return true
+        let localRefusalEnd = [
+            refusalPhraseRegex.matches(in: localStr, options: [], range: localRange).last,
+            trailingNegationWordRegex.matches(in: localStr, options: [], range: localRange).last,
+        ]
+        .compactMap { $0.map { $0.range.location + $0.range.length } }
+        .max()
+        let localResetEnd = refusalCorrectionResetRegex
+            .matches(in: localStr, options: [], range: localRange)
+            .last
+            .map { $0.range.location + $0.range.length }
+        if let refEnd = localRefusalEnd {
+            if let resetEnd = localResetEnd, resetEnd > refEnd {
+                // Contrast/acknowledgment after refusal cancels refusal for subsequent items in this clause
+            } else {
+                return true
+            }
         }
 
         if let lastComma = sentencePrefix.lastIndex(of: ","),
@@ -505,8 +532,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
 
         let clauses = sentencePrefix.split(separator: ",", omittingEmptySubsequences: false)
-        for clauseSub in clauses.reversed() {
-            let clauseStr = String(clauseSub)
+        for idx in stride(from: clauses.count - 1, through: 0, by: -1) {
+            let clauseStr = String(clauses[idx])
             let clauseRange = NSRange(clauseStr.startIndex..<clauseStr.endIndex, in: clauseStr)
             let lastReqEnd = requestOrQueryPrefixRegex
                 .matches(in: clauseStr, options: [], range: clauseRange)
@@ -525,6 +552,19 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 return true
             } else if lastResetEnd != nil {
                 break
+            }
+            if idx > 0 {
+                let isEmptyTail = idx == clauses.count - 1
+                    && clauseStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let clauseLeadingText = isEmptyTail ? String(text[matchRange]) : clauseStr
+                let leadingNS = NSRange(clauseLeadingText.startIndex..<clauseLeadingText.endIndex, in: clauseLeadingText)
+                if imperativeInstructionOpenerRegex.firstMatch(in: clauseLeadingText, options: [], range: leadingNS) != nil {
+                    let prevClause = String(clauses[idx - 1])
+                    let prevNS = NSRange(prevClause.startIndex..<prevClause.endIndex, in: prevClause)
+                    if bareRequestOpenerRegex.firstMatch(in: prevClause, options: [], range: prevNS) == nil {
+                        break
+                    }
+                }
             }
         }
 

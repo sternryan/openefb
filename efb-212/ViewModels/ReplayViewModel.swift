@@ -152,6 +152,7 @@ final class ReplayViewModel {
         }
 
         let flightID = flightRecord.id
+        let flightStartDate = flightRecord.startDate
         let storedAudioPath = flightRecord.audioFileURL
         let stager: @Sendable (String?) async throws -> StagedAudioFile? = audioStager ?? { path in
             try Self.stageTrustedAudio(storedPath: path)
@@ -208,7 +209,8 @@ final class ReplayViewModel {
                 try self.replayEngine.loadFlight(
                     flightID: flightID,
                     recordingDB: recordingDB,
-                    stagedAudio: stagedAudio
+                    stagedAudio: stagedAudio,
+                    flightStartDate: flightStartDate
                 )
                 self.isLoading = false
             } catch {

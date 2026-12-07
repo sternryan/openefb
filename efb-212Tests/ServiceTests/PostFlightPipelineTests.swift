@@ -10,6 +10,7 @@
 
 import AVFoundation
 import Darwin
+import CoreLocation
 import Foundation
 import GRDB
 import Speech
@@ -1155,6 +1156,22 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Can you maintain 5000?", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Affirm", confidence: 0.95, audioStartTime: 3, audioEndTime: 4, flightPhase: "climb", speaker: "pilot"),
         ]) == nil)
+
+        // Status question before imperative ATC instruction ("Do you have the field in sight, contact tower 118.5") remains scorable
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do you have the field in sight, contact tower 118.5", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, 118.5", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Contrast/acknowledgment in spoken order inside a refusal clause ("Unable to maintain 5000 but able to fly heading 270") credits accepted heading
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but able to fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000 but not able to fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
 
         // Angle-qualified correction ("280 degrees") retracts prior heading 270
         #expect(calc.calculateReadbackAccuracy(segments: [
@@ -3790,24 +3807,56 @@ struct PostFlightPipelineTests {
             await stalledTask.value
             return
         }
-        let outerWatchdogBox = BoundedWaitBox()
+        enum OuterWatchdogOutcome: Sendable {
+            case probeCompleted(Bool)
+            case outerTimedOut
+        }
+        final class OuterWatchdogBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var outcome: OuterWatchdogOutcome?
+            private var waiter: CheckedContinuation<OuterWatchdogOutcome, Never>?
+            func resolve(_ value: OuterWatchdogOutcome) {
+                let cont: CheckedContinuation<OuterWatchdogOutcome, Never>? = lock.withLock {
+                    guard outcome == nil else { return nil }
+                    outcome = value
+                    let c = waiter
+                    waiter = nil
+                    return c
+                }
+                cont?.resume(returning: value)
+            }
+            func awaitOutcome() async -> OuterWatchdogOutcome {
+                await withCheckedContinuation { cont in
+                    let existing: OuterWatchdogOutcome? = lock.withLock {
+                        if let o = outcome { return o }
+                        waiter = cont
+                        return nil
+                    }
+                    if let existing { cont.resume(returning: existing) }
+                }
+            }
+        }
+        let outerWatchdogBox = OuterWatchdogBox()
         let probeTask = Task.detached {
             let timedOutOnStall = await cancelAndAwaitBounded(stalledTask, timeout: .milliseconds(50))
-            outerWatchdogBox.resolve(timedOutOnStall == false)
+            outerWatchdogBox.resolve(.probeCompleted(timedOutOnStall == false))
         }
         let outerTimer = Task.detached {
             try? await Task.sleep(for: .seconds(2))
-            outerWatchdogBox.resolve(false)
+            outerWatchdogBox.resolve(.outerTimedOut)
         }
-        let selfTestPassed = await outerWatchdogBox.awaitResult()
+        let outerOutcome = await outerWatchdogBox.awaitOutcome()
         outerTimer.cancel()
-        if !selfTestPassed {
-            Issue.record("cancelAndAwaitBounded self-test exceeded 2-second outer watchdog or returned true on a parked task")
-        }
-        #expect(selfTestPassed == true)
         await stallGate.release()
         await stalledTask.value
-        await probeTask.value
+        switch outerOutcome {
+        case .outerTimedOut:
+            Issue.record("cancelAndAwaitBounded self-test exceeded 2-second outer watchdog")
+            return
+        case .probeCompleted(let passed):
+            #expect(passed == true)
+            await probeTask.value
+        }
 
         let stageGate = AsyncStageGate()
         let cancelRecordID = UUID()
@@ -4309,8 +4358,55 @@ struct PostFlightPipelineTests {
                 audioURL: cancelSrc,
                 trustedAudioRoot: prodRecordings
             )
-            #expect(shortTrackEngine.totalDuration >= 0.95)
+            #expect(abs(shortTrackEngine.totalDuration - 1.0) < 0.05)
             shortTrackEngine.cleanup()
+        }
+
+        // Late-GPS alignment against shared flightStartDate origin (t=0):
+        // transcript ends at 100s while GPS starts at +30s and ends at +120s -> totalDuration == 120s and lat interpolates against ltBase.
+        let lateGPSFlightID = UUID()
+        try db.insertTranscript(TranscriptSegmentRecord(
+            flightID: lateGPSFlightID,
+            timestamp: ltBase,
+            text: "Ready for departure",
+            confidence: 0.95,
+            audioStartTime: 0.0,
+            audioEndTime: 100.0,
+            flightPhase: "taxi",
+            speaker: "pilot"
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: lateGPSFlightID,
+            timestamp: ltBase.addingTimeInterval(30.0),
+            latitude: 37.0,
+            longitude: -122.0,
+            altitudeFeet: 3000.0,
+            groundSpeedKnots: 110.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: lateGPSFlightID,
+            timestamp: ltBase.addingTimeInterval(120.0),
+            latitude: 37.9,
+            longitude: -122.9,
+            altitudeFeet: 3900.0,
+            groundSpeedKnots: 110.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try await MainActor.run {
+            let lateGPSEngine = ReplayEngine()
+            try lateGPSEngine.loadFlight(
+                flightID: lateGPSFlightID,
+                recordingDB: db,
+                audioURL: nil,
+                flightStartDate: ltBase
+            )
+            #expect(abs(lateGPSEngine.totalDuration - 120.0) < 0.01)
+            #expect(abs(lateGPSEngine.interpolatedPosition(at: 30.0).coordinate.latitude - 37.0) < 0.001)
+            #expect(abs(lateGPSEngine.interpolatedPosition(at: 75.0).coordinate.latitude - 37.45) < 0.001)
+            lateGPSEngine.cleanup()
         }
     }
 

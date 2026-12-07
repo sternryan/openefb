@@ -107,7 +107,8 @@ final class ReplayEngine {
         flightID: UUID,
         recordingDB: RecordingDatabase,
         audioURL: URL?,
-        trustedAudioRoot: URL = FlightBundleImporter.defaultRecordingsDirectory()
+        trustedAudioRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
+        flightStartDate: Date? = nil
     ) throws {
         let staged: StagedAudioFile?
         if let audioURL {
@@ -123,12 +124,22 @@ final class ReplayEngine {
         } else {
             staged = nil
         }
-        try loadFlight(flightID: flightID, recordingDB: recordingDB, stagedAudio: staged)
+        try loadFlight(
+            flightID: flightID,
+            recordingDB: recordingDB,
+            stagedAudio: staged,
+            flightStartDate: flightStartDate
+        )
     }
 
     /// Load flight data from RecordingDatabase using an already-staged private audio snapshot
     /// (`StagedAudioFile`), owning and cleaning up its temporary directory when replay ends.
-    func loadFlight(flightID: UUID, recordingDB: RecordingDatabase, stagedAudio: StagedAudioFile?) throws {
+    func loadFlight(
+        flightID: UUID,
+        recordingDB: RecordingDatabase,
+        stagedAudio: StagedAudioFile?,
+        flightStartDate: Date? = nil
+    ) throws {
         cleanup()
         do {
             // Fetch data from GRDB
@@ -136,15 +147,18 @@ final class ReplayEngine {
             transcriptSegments = try recordingDB.transcriptSegments(forFlight: flightID)
             phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
 
-            // Set recording start time from first track point, or back-calculate from first segment offset
-            recordingStartTime = trackPoints.first?.timestamp
-                ?? transcriptSegments.first.map { $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime)) }
-                ?? Date()
+            let transcriptOrigin = transcriptSegments.first.map {
+                $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime))
+            }
+            recordingStartTime = [flightStartDate, trackPoints.first?.timestamp, transcriptOrigin]
+                .compactMap { $0 }
+                .min() ?? Date()
 
             // Compute total duration across the latest endpoint of track, audio, and transcripts
+            // relative to the shared recordingStartTime origin.
             var resolvedDuration: TimeInterval = 0
-            if let first = trackPoints.first, let last = trackPoints.last {
-                resolvedDuration = max(resolvedDuration, last.timestamp.timeIntervalSince(first.timestamp))
+            if let last = trackPoints.last {
+                resolvedDuration = max(resolvedDuration, last.timestamp.timeIntervalSince(recordingStartTime))
             }
 
             // Set up AVAudioPlayer from private staged regular file copy
