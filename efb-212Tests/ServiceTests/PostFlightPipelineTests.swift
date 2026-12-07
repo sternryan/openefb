@@ -1130,11 +1130,31 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, maintain 5000, is that correct?", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
 
-        // Question containing "able" ("are we able to...") preserves query state across subsequent comma clause
+        // Question containing "able" ("are we able to...") preserves query state across subsequent comma clause (with or without "?")
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Are we able to maintain 5000, heading 270?", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Are we able to maintain 5000, heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Coordinated refusal alternative (", or ...") carries refusal across commas, unlike independent non-"or" items
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000, or fly heading 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000, right heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain 5000, right heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
+
+        // Interrogative ATC utterances produce no scorable clearance pair
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Can you maintain 5000?", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Affirm", confidence: 0.95, audioStartTime: 3, audioEndTime: 4, flightPhase: "climb", speaker: "pilot"),
+        ]) == nil)
 
         // Angle-qualified correction ("280 degrees") retracts prior heading 270
         #expect(calc.calculateReadbackAccuracy(segments: [
@@ -3758,16 +3778,36 @@ struct PostFlightPipelineTests {
             return completed
         }
 
-        // Verify cancelAndAwaitBounded returns false without hanging when a task is parked at a gate
+        // Verify cancelAndAwaitBounded returns false within 2s without hanging when a task is parked at a gate
         let stallGate = AsyncStageGate()
         let stalledTask = Task<Void, Never> {
             await stallGate.recordStagedRoot(dir)
         }
-        #expect(await stallGate.waitEntered() == true)
-        let timedOutOnStall = await cancelAndAwaitBounded(stalledTask, timeout: .milliseconds(50))
-        #expect(timedOutOnStall == false)
+        let stallEntered = await stallGate.waitEntered()
+        #expect(stallEntered == true)
+        if !stallEntered {
+            await stallGate.release()
+            await stalledTask.value
+            return
+        }
+        let outerWatchdogBox = BoundedWaitBox()
+        let probeTask = Task.detached {
+            let timedOutOnStall = await cancelAndAwaitBounded(stalledTask, timeout: .milliseconds(50))
+            outerWatchdogBox.resolve(timedOutOnStall == false)
+        }
+        let outerTimer = Task.detached {
+            try? await Task.sleep(for: .seconds(2))
+            outerWatchdogBox.resolve(false)
+        }
+        let selfTestPassed = await outerWatchdogBox.awaitResult()
+        outerTimer.cancel()
+        if !selfTestPassed {
+            Issue.record("cancelAndAwaitBounded self-test exceeded 2-second outer watchdog or returned true on a parked task")
+        }
+        #expect(selfTestPassed == true)
         await stallGate.release()
         await stalledTask.value
+        await probeTask.value
 
         let stageGate = AsyncStageGate()
         let cancelRecordID = UUID()
@@ -4182,6 +4222,96 @@ struct PostFlightPipelineTests {
         #expect(await MainActor.run { danglingVM.isLoading } == false)
         #expect(await MainActor.run { danglingVM.loadError } != nil)
         #expect(await MainActor.run { danglingVM.replayEngine.activeAudioURL } == nil)
+
+        // 3g-3) FlightDetailView.canOpenReplay allows transcript-only flights (while enforcing quarantine & idle state),
+        //       and ReplayEngine.loadFlight extends totalDuration to the max across track, audio, and transcript endpoints.
+        await MainActor.run {
+            let transcriptOnlyRecord = SchemaV1.FlightRecord()
+            transcriptOnlyRecord.id = UUID()
+            transcriptOnlyRecord.trackPointCount = 0
+            transcriptOnlyRecord.transcriptSegmentCount = 2
+            transcriptOnlyRecord.audioFileURL = nil
+
+            #expect(FlightDetailView.canOpenReplay(for: transcriptOnlyRecord, recordingStatus: .idle, isQuarantined: false) == true)
+            #expect(FlightDetailView.canOpenReplay(for: transcriptOnlyRecord, recordingStatus: .idle, isQuarantined: true) == false)
+            #expect(FlightDetailView.canOpenReplay(for: transcriptOnlyRecord, recordingStatus: .recording, isQuarantined: false) == false)
+
+            let emptyRecord = SchemaV1.FlightRecord()
+            emptyRecord.id = UUID()
+            #expect(FlightDetailView.canOpenReplay(for: emptyRecord, recordingStatus: .idle, isQuarantined: false) == false)
+        }
+
+        let longTailFlightID = UUID()
+        let ltBase = Date(timeIntervalSince1970: 1_760_660_000)
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: longTailFlightID,
+            timestamp: ltBase,
+            latitude: 37.5,
+            longitude: -122.2,
+            altitudeFeet: 3500.0,
+            groundSpeedKnots: 115.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: longTailFlightID,
+            timestamp: ltBase.addingTimeInterval(60.0),
+            latitude: 37.55,
+            longitude: -122.25,
+            altitudeFeet: 3600.0,
+            groundSpeedKnots: 115.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTranscript(TranscriptSegmentRecord(
+            flightID: longTailFlightID,
+            timestamp: ltBase.addingTimeInterval(85.0),
+            text: "Clear of active",
+            confidence: 0.95,
+            audioStartTime: 85.0,
+            audioEndTime: 90.0,
+            flightPhase: "taxi",
+            speaker: "pilot"
+        ))
+        try await MainActor.run {
+            let longTailEngine = ReplayEngine()
+            try longTailEngine.loadFlight(flightID: longTailFlightID, recordingDB: db, audioURL: nil)
+            #expect(abs(longTailEngine.totalDuration - 90.0) < 0.01)
+            longTailEngine.cleanup()
+        }
+
+        let shortTrackAudioFlightID = UUID()
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: shortTrackAudioFlightID,
+            timestamp: ltBase,
+            latitude: 37.5,
+            longitude: -122.2,
+            altitudeFeet: 3500.0,
+            groundSpeedKnots: 115.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try db.insertTrackPoint(TrackPointRecord(
+            flightID: shortTrackAudioFlightID,
+            timestamp: ltBase.addingTimeInterval(0.5),
+            latitude: 37.51,
+            longitude: -122.21,
+            altitudeFeet: 3510.0,
+            groundSpeedKnots: 115.0,
+            verticalSpeedFPM: 0.0,
+            courseDegrees: 270.0
+        ))
+        try await MainActor.run {
+            let shortTrackEngine = ReplayEngine()
+            try shortTrackEngine.loadFlight(
+                flightID: shortTrackAudioFlightID,
+                recordingDB: db,
+                audioURL: cancelSrc,
+                trustedAudioRoot: prodRecordings
+            )
+            #expect(shortTrackEngine.totalDuration >= 0.95)
+            shortTrackEngine.cleanup()
+        }
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {

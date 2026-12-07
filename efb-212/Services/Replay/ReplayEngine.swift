@@ -141,11 +141,10 @@ final class ReplayEngine {
                 ?? transcriptSegments.first.map { $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime)) }
                 ?? Date()
 
-            // Compute total duration from first/last track point timestamps (fallback to audio duration below)
+            // Compute total duration across the latest endpoint of track, audio, and transcripts
+            var resolvedDuration: TimeInterval = 0
             if let first = trackPoints.first, let last = trackPoints.last {
-                totalDuration = last.timestamp.timeIntervalSince(first.timestamp)
-            } else {
-                totalDuration = 0
+                resolvedDuration = max(resolvedDuration, last.timestamp.timeIntervalSince(first.timestamp))
             }
 
             // Set up AVAudioPlayer from private staged regular file copy
@@ -155,13 +154,14 @@ final class ReplayEngine {
                 player.prepareToPlay()
                 audioPlayer = player
                 stagedAudioLifetime = StagedAudioLifetime(stagedAudio)
-                if totalDuration <= 0, player.duration > 0 {
-                    totalDuration = player.duration
+                if player.duration > 0 {
+                    resolvedDuration = max(resolvedDuration, player.duration)
                 }
             }
-            if totalDuration <= 0, let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
-                totalDuration = maxEnd
+            if let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
+                resolvedDuration = max(resolvedDuration, maxEnd)
             }
+            totalDuration = resolvedDuration
 
             // Compute phase marker fractions after totalDuration is resolved (including audio-only flights)
             computePhaseMarkerFractions()

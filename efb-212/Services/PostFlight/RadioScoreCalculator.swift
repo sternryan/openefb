@@ -143,9 +143,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
         )
     }()
 
+    private static let coordinatedAlternativeOpenerRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "^\\s*(?:or|nor)\\b", options: [.caseInsensitive])
+    }()
+
     private static let requestOrQueryPrefixRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i)|could\\s+(?:we|i)|may\\s+(?:we|i)|are\\s+we|am\\s+i|were\\s+we|was\\s+i|is\\s+that|do\\s+you\\s+want|should\\s+(?:we|i)|confirm|verify|say\\s+again)\\b",
+            pattern: "\\b(?:request(?:ing)?|can\\s+(?:we|i|you)|could\\s+(?:we|i|you)|may\\s+(?:we|i)|are\\s+(?:we|you)|am\\s+i|were\\s+we|was\\s+i|will\\s+you|would\\s+you|is\\s+that|do\\s+you\\s+(?:want|have|copy|accept)|should\\s+(?:we|i)|confirm|verify|say\\s+again)\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -410,6 +414,14 @@ nonisolated struct RadioScoreCalculator: Sendable {
             let prevRange = NSRange(prevStr.startIndex..<prevStr.endIndex, in: prevStr)
             if bareRefusalOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil {
                 return true
+            }
+            if refusalCorrectionResetRegex.firstMatch(in: localStr, options: [], range: localRange) == nil,
+               coordinatedAlternativeOpenerRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
+                let beforeCommaStr = String(beforeComma)
+                if !beforeCommaStr.isEmpty,
+                   isMatchRefused(in: beforeCommaStr, matchRange: beforeCommaStr.endIndex..<beforeCommaStr.endIndex) {
+                    return true
+                }
             }
         }
 
@@ -1063,7 +1075,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     return replacementRegex.firstMatch(in: after, options: [], range: nsRange) != nil
                 }
             )
-            for item in activeKindMatches where !isProhibitedInstruction(in: text, matchRange: item.range) {
+            for item in activeKindMatches
+                where !isProhibitedInstruction(in: text, matchRange: item.range)
+                    && !isRequestOrQuery(in: text, matchRange: item.range) {
                 tokens.append(item.token)
             }
         }
@@ -1073,7 +1087,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             in: text,
             regex: atcRunwayRegex
         )
-        for mention in activeRunways {
+        for mention in activeRunways where !isRequestOrQuery(in: text, matchRange: mention.range) {
             let prohibited = isProhibitedInstruction(in: text, matchRange: mention.range)
             if prohibited {
                 if let action = mention.action {
@@ -1110,7 +1124,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     || !extractPilotHeadingMentions(from: after).isEmpty
             }
         )
-        for item in activeHeadings where !isProhibitedInstruction(in: text, matchRange: item.range) {
+        for item in activeHeadings
+            where !isProhibitedInstruction(in: text, matchRange: item.range)
+                && !isRequestOrQuery(in: text, matchRange: item.range) {
             tokens.append(ClearanceToken(kind: .heading, value: item.value))
         }
 
@@ -1131,7 +1147,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 !extractVHFComFrequenciesKHz(from: after).isEmpty
             }
         )
-        for item in activeFreqs where !isProhibitedInstruction(in: text, matchRange: item.range) {
+        for item in activeFreqs
+            where !isProhibitedInstruction(in: text, matchRange: item.range)
+                && !isRequestOrQuery(in: text, matchRange: item.range) {
             tokens.append(ClearanceToken(kind: .frequency, value: String(item.khz)))
         }
         return tokens

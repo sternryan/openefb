@@ -146,6 +146,17 @@ struct FlightDetailView: View {
 
     // MARK: - Replay Section
 
+    static func canOpenReplay(
+        for record: SchemaV1.FlightRecord,
+        recordingStatus: RecordingStatus,
+        isQuarantined: Bool
+    ) -> Bool {
+        guard recordingStatus == .idle, !isQuarantined else { return false }
+        return record.trackPointCount > 0
+            || record.transcriptSegmentCount > 0
+            || record.audioFileURL != nil
+    }
+
     @ViewBuilder
     private var replaySection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -157,8 +168,11 @@ struct FlightDetailView: View {
                 Label("Stop the current recording to replay a flight", systemImage: "exclamationmark.triangle")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if (flightRecord.trackPointCount > 0 || flightRecord.audioFileURL != nil),
-                      !appState.isFlightQuarantined(flightRecord.id) {
+            } else if Self.canOpenReplay(
+                for: flightRecord,
+                recordingStatus: appState.recordingStatus,
+                isQuarantined: appState.isFlightQuarantined(flightRecord.id)
+            ) {
                 NavigationLink {
                     ReplayView(flightRecord: flightRecord)
                 } label: {
@@ -179,7 +193,7 @@ struct FlightDetailView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Label("No track or audio data available for replay", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                Label("No track, transcript, or audio data available for replay", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
