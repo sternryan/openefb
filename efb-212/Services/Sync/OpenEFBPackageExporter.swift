@@ -29,6 +29,8 @@ nonisolated enum OpenEFBPackageExporter {
     static func exportVerifiedPackage(
         bundleURL: URL,
         toDirectory destinationParent: URL,
+        expectedFlightID: UUID? = nil,
+        expectedSessionID: String? = nil,
         onWaitingForDestinationLock: (@Sendable () -> Void)? = nil,
         validateFlightAllowed: @escaping @Sendable (UUID) throws -> Void
     ) async throws -> VerifiedExportedPackage {
@@ -44,6 +46,16 @@ nonisolated enum OpenEFBPackageExporter {
                         let loaded = try FlightBundleReader.read(bundleURL: bundleURL, verifyChecksums: false)
                         guard loaded.manifest.sealed else {
                             throw LocalSyncError.badRequest("Bundle is not sealed")
+                        }
+                        if let expectedFlightID, loaded.manifest.flightID != expectedFlightID {
+                            throw LocalSyncError.flightIDCollision(
+                                sessionID: loaded.manifest.sessionID,
+                                existingFlightID: expectedFlightID,
+                                incomingFlightID: loaded.manifest.flightID
+                            )
+                        }
+                        if let expectedSessionID, loaded.manifest.sessionID != expectedSessionID {
+                            throw LocalSyncError.badRequest("Selected session ID mismatch")
                         }
                         try validateFlightAllowed(loaded.manifest.flightID)
                         return try stageVerifiedPackageSnapshot(
@@ -73,15 +85,30 @@ nonisolated enum OpenEFBPackageExporter {
     static func exportPackage(
         bundleURL: URL,
         toDirectory destinationParent: URL,
+        expectedFlightID: UUID? = nil,
+        expectedSessionID: String? = nil,
         validateFlightAllowed: @Sendable (UUID) throws -> Void
     ) throws -> URL {
-        let loaded = try FlightBundleReader.read(bundleURL: bundleURL, verifyChecksums: true)
-        try validateFlightAllowed(loaded.manifest.flightID)
-        let snapshot = try stageVerifiedPackageSnapshot(
-            bundleURL: bundleURL,
-            destinationParent: destinationParent,
-            loaded: loaded
-        )
+        let snapshot: (tempPackageURL: URL, packageURL: URL, flightID: UUID, sessionID: String) =
+            try BundleDestinationCoordinator.shared.withLock(for: bundleURL) {
+                let loaded = try FlightBundleReader.read(bundleURL: bundleURL, verifyChecksums: true)
+                if let expectedFlightID, loaded.manifest.flightID != expectedFlightID {
+                    throw LocalSyncError.flightIDCollision(
+                        sessionID: loaded.manifest.sessionID,
+                        existingFlightID: expectedFlightID,
+                        incomingFlightID: loaded.manifest.flightID
+                    )
+                }
+                if let expectedSessionID, loaded.manifest.sessionID != expectedSessionID {
+                    throw LocalSyncError.badRequest("Selected session ID mismatch")
+                }
+                try validateFlightAllowed(loaded.manifest.flightID)
+                return try stageVerifiedPackageSnapshot(
+                    bundleURL: bundleURL,
+                    destinationParent: destinationParent,
+                    loaded: loaded
+                )
+            }
         let fm = FileManager.default
         defer { try? fm.removeItem(at: snapshot.tempPackageURL) }
         return try installStagedPackage(

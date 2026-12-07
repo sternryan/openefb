@@ -79,6 +79,12 @@ final class ReplayViewModel {
         isLoading = true
         loadError = nil
 
+        guard !appState.isFlightQuarantined(flightRecord.id) else {
+            loadError = "Flight replay is unavailable while recovery quarantine is active."
+            isLoading = false
+            return
+        }
+
         guard let recordingDB = appState.getOrCreateRecordingDatabase() else {
             loadError = "Could not access recording database."
             isLoading = false

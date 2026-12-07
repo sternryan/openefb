@@ -231,6 +231,7 @@ final class AppState {
         }
 
         let scanTask = Task<StartupRecoveryReport, Never> { @MainActor in
+            defer { self.activeImportRecoveryTask = nil }
             let mutationGenBeforeScan = self.quarantineMutationGeneration
 
             guard let db = recordingDatabase ?? self.getOrCreateRecordingDatabase() else {
@@ -330,9 +331,7 @@ final class AppState {
         }
 
         activeImportRecoveryTask = scanTask
-        let result = await scanTask.value
-        activeImportRecoveryTask = nil
-        return result
+        return await scanTask.value
     }
 
     // MARK: - Currency Warning State

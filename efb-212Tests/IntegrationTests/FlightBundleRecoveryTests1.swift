@@ -319,6 +319,7 @@ struct FlightBundleRecoveryTests1 {
         let server = LocalSyncServer(
             bundlesRootURL: serverBundlesDir,
             advertiseBonjour: false,
+            isFlightShareable: { _ in true },
             onHTTPRequestPath: { path in
                 p2pReqPathsLock.withLock { $0.append(path) }
             }

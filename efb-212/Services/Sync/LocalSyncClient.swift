@@ -30,7 +30,7 @@ actor AsyncDestinationLock {
     private var cancelledWaiterIDs: Set<UUID> = []
 
     private static func key(for url: URL) -> String {
-        url.standardizedFileURL.resolvingSymlinksInPath().path
+        url.standardizedFileURL.resolvingSymlinksInPath().path.lowercased()
     }
 
     private func cancelWaiter(id: UUID, key: String) {
@@ -546,7 +546,20 @@ nonisolated struct LocalSyncClient: Sendable {
             createdImportCopyURL = immutableImportCopyURL
             cleanPromoted = true
             try beforeFinalImportCopyRead?(immutableImportCopyURL)
-            let copyBundle = try FlightBundleReader.read(bundleURL: immutableImportCopyURL, verifyChecksums: false)
+            let copyBundle = try FlightBundleReader.read(bundleURL: immutableImportCopyURL, verifyChecksums: true)
+            if let expectedFlightID, copyBundle.manifest.flightID != expectedFlightID {
+                throw LocalSyncError.flightIDCollision(
+                    sessionID: sessionID,
+                    existingFlightID: expectedFlightID,
+                    incomingFlightID: copyBundle.manifest.flightID
+                )
+            }
+            guard copyBundle.manifest.sealed == true,
+                  copyBundle.manifest.sessionID == sessionID,
+                  copyBundle.manifest.flightID == stagedLoaded.manifest.flightID else {
+                throw LocalSyncError.badRequest("Immutable import copy manifest identity or sealed state mismatch")
+            }
+            try validateFlightAllowed(copyBundle.manifest.flightID)
             handedOffImportCopy = true
             try? fm.removeItem(at: stagingDir)
             await AsyncDestinationLock.shared.release(lockLease)
@@ -566,6 +579,7 @@ nonisolated struct LocalSyncClient: Sendable {
                 sessionID: sessionID
             )
             try Task.checkCancellation()
+            let preparedBundle = Self.relocateLoadedBundle(stagedLoaded, toDirectory: destinationDirectory)
             if fm.fileExists(atPath: destinationDirectory.path) {
                 _ = try fm.replaceItemAt(
                     destinationDirectory,
@@ -577,7 +591,7 @@ nonisolated struct LocalSyncClient: Sendable {
                 try fm.moveItem(at: cleanStageDir, to: destinationDirectory)
             }
             cleanPromoted = true
-            return try FlightBundleReader.read(bundleURL: destinationDirectory, verifyChecksums: false)
+            return preparedBundle
         }
         try? fm.removeItem(at: stagingDir)
         await AsyncDestinationLock.shared.release(lockLease)
@@ -698,6 +712,32 @@ nonisolated struct LocalSyncClient: Sendable {
         throw LocalSyncError.invalidEndpoint("Unencrypted HTTP URL rejected; use HTTPS or P2P endpoint")
     }
 
+    private static func relocateLoadedBundle(_ loaded: LoadedFlightBundle, toDirectory destinationDirectory: URL) -> LoadedFlightBundle {
+        let relocatedChunks = loaded.chunks.map { chunk in
+            VerifiedChunkInfo(
+                fileName: chunk.fileName,
+                fileURL: destinationDirectory.appendingPathComponent(chunk.fileName),
+                receipt: chunk.receipt,
+                frames: chunk.frames,
+                bytes: chunk.bytes,
+                sha256: chunk.sha256,
+                receiptVerified: chunk.receiptVerified
+            )
+        }
+        return LoadedFlightBundle(
+            directoryURL: destinationDirectory,
+            manifest: loaded.manifest,
+            audioProtocol: loaded.audioProtocol,
+            chunks: relocatedChunks,
+            trackPoints: loaded.trackPoints,
+            phaseMarkers: loaded.phaseMarkers,
+            events: loaded.events,
+            files: loaded.files,
+            totalAudioDurationSeconds: loaded.totalAudioDurationSeconds,
+            totalBytes: loaded.totalBytes
+        )
+    }
+
     private func getData(target: LocalSyncTarget, path: String, pin: String) async throws -> Data {
         switch target {
         case .url(let baseURL):
@@ -711,6 +751,14 @@ nonisolated struct LocalSyncClient: Sendable {
             let (asyncBytes, response) = try await session.bytes(for: req, delegate: redirectDelegate)
             guard let http = response as? HTTPURLResponse else {
                 throw LocalSyncError.httpError(0, "Non-HTTP response")
+            }
+            if http.value(forHTTPHeaderField: "Transfer-Encoding") != nil {
+                throw LocalSyncError.httpError(http.statusCode, "Unsupported Transfer-Encoding header")
+            }
+            if let rawCL = http.value(forHTTPHeaderField: "Content-Length")?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawCL.isEmpty,
+               (rawCL.contains(",") || Int64(rawCL) == nil) {
+                throw LocalSyncError.httpError(http.statusCode, "Conflicting or invalid Content-Length header: \(rawCL)")
             }
             if http.expectedContentLength > Int64(maxMetadataBytes) {
                 throw LocalSyncError.responseTooLarge("Metadata Content-Length \(http.expectedContentLength) exceeds \(maxMetadataBytes)")
@@ -763,13 +811,20 @@ nonisolated struct LocalSyncClient: Sendable {
             throw LocalSyncError.httpError(0, "Non-HTTP response")
         }
 
+        if http.value(forHTTPHeaderField: "Transfer-Encoding") != nil {
+            throw LocalSyncError.httpError(http.statusCode, "Unsupported Transfer-Encoding header")
+        }
+        let rawCLHeader = http.value(forHTTPHeaderField: "Content-Length")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawCLHeader, !rawCLHeader.isEmpty, (rawCLHeader.contains(",") || Int64(rawCLHeader) == nil) {
+            throw LocalSyncError.httpError(http.statusCode, "Conflicting or invalid Content-Length header: \(rawCLHeader)")
+        }
         let contentRange = http.value(forHTTPHeaderField: "Content-Range")
         try Self.preparePartFileForResponse(
             statusCode: http.statusCode,
             contentRange: contentRange,
             existingSize: existingSize,
             expectedTotalBytes: entry.bytes,
-            contentLengthHeader: http.value(forHTTPHeaderField: "Content-Length"),
+            contentLengthHeader: rawCLHeader,
             entryName: entry.name,
             partURL: partURL
         )
@@ -960,7 +1015,7 @@ nonisolated struct LocalSyncClient: Sendable {
             }
             return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } else {
-            let fd = Darwin.open(partURL.path, O_WRONLY | O_NOFOLLOW)
+            let fd = Darwin.open(partURL.path, O_RDWR | O_NOFOLLOW)
             guard fd >= 0 else {
                 throw LocalSyncError.invalidFileName("Cannot securely resume non-regular staging file \(partURL.lastPathComponent)")
             }
@@ -969,7 +1024,50 @@ nonisolated struct LocalSyncClient: Sendable {
                 Darwin.close(fd)
                 throw LocalSyncError.invalidFileName("Resume target is not a regular file \(partURL.lastPathComponent)")
             }
-            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            if st.st_nlink == 1 {
+                return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            }
+            // Existing .part shares an inode with another hard link; copy its contents into a
+            // fresh private inode before resuming so 206 writes cannot mutate external files.
+            let privURL = partURL.deletingLastPathComponent()
+                .appendingPathComponent(".\(partURL.lastPathComponent).priv-\(UUID().uuidString)")
+            _ = Darwin.unlink(privURL.path)
+            let privFd = Darwin.open(privURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard privFd >= 0 else {
+                Darwin.close(fd)
+                throw LocalSyncError.invalidFileName("Cannot allocate private staging inode for \(partURL.lastPathComponent)")
+            }
+            do {
+                let srcHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                let dstHandle = FileHandle(fileDescriptor: privFd, closeOnDealloc: false)
+                while let chunk = try srcHandle.read(upToCount: LocalSyncConstants.streamChunkSize), !chunk.isEmpty {
+                    try dstHandle.write(contentsOf: chunk)
+                }
+                try dstHandle.synchronize()
+            } catch {
+                Darwin.close(fd)
+                Darwin.close(privFd)
+                _ = Darwin.unlink(privURL.path)
+                throw error
+            }
+            Darwin.close(fd)
+            Darwin.close(privFd)
+            guard Darwin.rename(privURL.path, partURL.path) == 0 else {
+                _ = Darwin.unlink(privURL.path)
+                throw LocalSyncError.invalidFileName("Cannot isolate private staging inode for \(partURL.lastPathComponent)")
+            }
+            let freshFd = Darwin.open(partURL.path, O_WRONLY | O_NOFOLLOW)
+            guard freshFd >= 0 else {
+                throw LocalSyncError.invalidFileName("Cannot reopen isolated staging file \(partURL.lastPathComponent)")
+            }
+            var freshSt = stat()
+            guard Darwin.fstat(freshFd, &freshSt) == 0,
+                  (freshSt.st_mode & S_IFMT) == S_IFREG,
+                  freshSt.st_nlink == 1 else {
+                Darwin.close(freshFd)
+                throw LocalSyncError.invalidFileName("Isolated staging file link count invalid for \(partURL.lastPathComponent)")
+            }
+            return FileHandle(fileDescriptor: freshFd, closeOnDealloc: true)
         }
     }
 
@@ -1289,6 +1387,12 @@ nonisolated struct LocalSyncClient: Sendable {
                     guard let colon = line.firstIndex(of: ":") else { continue }
                     let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                     let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if k == "content-length" && headers["content-length"] != nil {
+                        throw LocalSyncError.httpError(code, "Conflicting duplicate Content-Length headers")
+                    }
+                    if k == "transfer-encoding" {
+                        throw LocalSyncError.httpError(code, "Unsupported Transfer-Encoding header")
+                    }
                     headers[k] = v
                 }
                 return (code, headers, bodyPrefix)

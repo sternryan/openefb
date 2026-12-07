@@ -366,6 +366,7 @@ struct LocalSyncQuarantineGateTests {
         let server = LocalSyncServer(
             bundlesRootURL: serverBundles,
             advertiseBonjour: false,
+            isFlightShareable: { _ in true },
             onHTTPRequestPath: { path in
                 reqPathsLock.withLock { $0.append(path) }
             }
@@ -446,7 +447,7 @@ struct LocalSyncQuarantineGateTests {
         try FileManager.default.copyItem(at: rev1, to: dest)
         let rev1Map = try directoryFileMap(at: dest)
 
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
 

@@ -360,8 +360,10 @@ struct LocalSyncImporterTests {
         _ = try await createSealedBundle(at: rootA, flightID: flightA, sessionID: sharedSession, tail: "N301A", startedAt: t0, amplitude: 300)
         _ = try await createSealedBundle(at: rootB, flightID: flightB, sessionID: sharedSession, tail: "N302B", startedAt: t0.addingTimeInterval(15), amplitude: 800)
 
-        let serverA = LocalSyncServer(bundlesRootURL: rootA, advertiseBonjour: false)
-        let serverB = LocalSyncServer(bundlesRootURL: rootB, advertiseBonjour: false)
+        let destDir = destRoot.appendingPathComponent(sharedSession, isDirectory: true)
+        let serverA = LocalSyncServer(bundlesRootURL: rootA, advertiseBonjour: false, isFlightShareable: { _ in true })
+        let serverB = LocalSyncServer(bundlesRootURL: rootB, advertiseBonjour: false, isFlightShareable: { _ in true })
+        do {
         let portA = try await serverA.start(port: 0)
         let portB = try await serverB.start(port: 0)
         let pinA = await serverA.currentPIN
@@ -389,7 +391,6 @@ struct LocalSyncImporterTests {
 
         // Direct downloadBundle against Server B with expectedFlightID == flightA MUST fail with flightIDCollision
         let targetB = LocalSyncTarget.endpoint(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: portB)!))
-        let destDir = destRoot.appendingPathComponent(sharedSession, isDirectory: true)
         do {
             _ = try await client.downloadBundle(
                 sessionID: sharedSession,
@@ -413,6 +414,11 @@ struct LocalSyncImporterTests {
         }
         await serverA.stop()
         await serverB.stop()
+        } catch {
+            await serverA.stop()
+            await serverB.stop()
+            throw error
+        }
         #expect(!FileManager.default.fileExists(atPath: destDir.path))
     }
 
@@ -538,10 +544,13 @@ struct LocalSyncImporterTests {
         let exported = try await OpenEFBPackageExporter.exportVerifiedPackage(bundleURL: safeBundle, toDirectory: exportRoot, validateFlightAllowed: { _ in })
         #expect(exported.flightID == flightID)
         #expect(exported.sessionID == "20261206T235100Z_SAFE")
+        #expect(FileManager.default.fileExists(atPath: exported.cleanupRootURL.path))
         #expect(exported.cleanupRootURL.deletingLastPathComponent().standardizedFileURL.path == exportRoot.standardizedFileURL.path)
+        #expect(exported.url.deletingLastPathComponent().standardizedFileURL.path == exported.cleanupRootURL.standardizedFileURL.path)
         #expect(FileManager.default.fileExists(atPath: exported.url.path))
-        try? FileManager.default.removeItem(at: exported.cleanupRootURL)
+        try FileManager.default.removeItem(at: exported.cleanupRootURL)
         #expect(!FileManager.default.fileExists(atPath: exported.cleanupRootURL.path))
+        #expect(!FileManager.default.fileExists(atPath: exported.url.path))
 
         // Tamper manifest sessionID to "../escape" while recomputing files.json entry for manifest.json so reader succeeds up to sessionID validation
         let badBundle = dir.appendingPathComponent("BadSessionBundle", isDirectory: true)
@@ -650,7 +659,7 @@ struct LocalSyncImporterTests {
         let srvRoot = dir.appendingPathComponent("Server", isDirectory: true)
         try FileManager.default.createDirectory(at: srvRoot, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: bURL, to: srvRoot.appendingPathComponent(sid, isDirectory: true))
-        let server = LocalSyncServer(bundlesRootURL: srvRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: srvRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
         struct InjectReadFail: Error {}
@@ -673,5 +682,67 @@ struct LocalSyncImporterTests {
             throw error
         }
         await server.stop()
+    }
+
+    @Test @MainActor func r22ReplayQuarantineGateAndExporterIdentitySelection() async throws {
+        let dir = try makeTempDir("r22-replay-export")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let srcA = dir.appendingPathComponent("SrcA", isDirectory: true)
+        let srcB = dir.appendingPathComponent("SrcB", isDirectory: true)
+        let recDir = dir.appendingPathComponent("Recordings", isDirectory: true)
+        let exportRoot = dir.appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: srcB, withIntermediateDirectories: true)
+
+        let flightA = UUID()
+        let flightB = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_761_850_000)
+        let (sessionA, bundleA) = try await createSealedBundle(at: srcA, flightID: flightA, sessionID: "20261206T235900Z_RPLA", tail: "N923A", startedAt: t0, amplitude: 300)
+        let (sessionB, bundleB) = try await createSealedBundle(at: srcB, flightID: flightB, sessionID: "20261206T235900Z_RPLB", tail: "N923B", startedAt: t0, amplitude: 450)
+
+        let db = try makeTestDatabase(in: dir)
+        let container = try ModelContainer(for: SchemaV1.FlightRecord.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let appState = AppState()
+
+        _ = try await FlightBundleImporter.importBundle(
+            from: bundleA,
+            modelContext: container.mainContext,
+            recordingDatabase: db,
+            recordingsDirectory: recDir
+        )
+
+        let ctx = ModelContext(container)
+        let recordA = try #require(try ctx.fetch(FetchDescriptor<SchemaV1.FlightRecord>()).first(where: { $0.id == flightA }))
+
+        // Quarantine flightA after view opened, then verify ReplayViewModel.loadFlight blocks engine load
+        appState.quarantineFlight(flightA, reason: "Quarantined before replay")
+        let vm = ReplayViewModel()
+        vm.loadFlight(flightRecord: recordA, appState: appState)
+        #expect(vm.isLoading == false)
+        #expect(vm.loadError != nil)
+        #expect(vm.replayEngine.trackPointCount == 0)
+
+        // Clear quarantine and verify exporter rejects mismatched expectedFlightID / expectedSessionID
+        appState.clearQuarantine(for: flightA)
+        await #expect(throws: LocalSyncError.flightIDCollision(sessionID: sessionB, existingFlightID: flightA, incomingFlightID: flightB)) {
+            _ = try await OpenEFBPackageExporter.exportVerifiedPackage(
+                bundleURL: bundleB,
+                toDirectory: exportRoot,
+                expectedFlightID: flightA,
+                expectedSessionID: sessionB,
+                validateFlightAllowed: appState.makePrePromotionQuarantineValidator()
+            )
+        }
+        await #expect(throws: LocalSyncError.self) {
+            _ = try await OpenEFBPackageExporter.exportVerifiedPackage(
+                bundleURL: bundleB,
+                toDirectory: exportRoot,
+                expectedFlightID: flightB,
+                expectedSessionID: sessionA,
+                validateFlightAllowed: appState.makePrePromotionQuarantineValidator()
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: exportRoot.appendingPathComponent("\(sessionB).openefb").path))
     }
 }

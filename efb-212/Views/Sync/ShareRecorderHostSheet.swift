@@ -46,6 +46,7 @@ struct ShareRecorderHostSheet: View {
     @State private var exportTask: Task<Void, Never>?
     @State private var isExportingPackage: Bool = false
     @State private var isSheetDismissed: Bool = false
+    @State private var hostStartGeneration: UInt64 = 0
     @State private var errorMessage: String?
 
     var body: some View {
@@ -93,7 +94,13 @@ struct ShareRecorderHostSheet: View {
                                 .textSelection(.enabled)
                             Button {
                                 #if canImport(UIKit)
-                                UIPasteboard.general.string = pairingSecret
+                                UIPasteboard.general.setItems(
+                                    [[UIPasteboard.typeAutomatic: pairingSecret]],
+                                    options: [
+                                        .localOnly: true,
+                                        .expirationDate: Date().addingTimeInterval(300)
+                                    ]
+                                )
                                 #endif
                                 copiedKey = true
                             } label: {
@@ -212,6 +219,7 @@ struct ShareRecorderHostSheet: View {
             }
             .onDisappear {
                 isSheetDismissed = true
+                hostStartGeneration &+= 1
                 exportTask?.cancel()
                 exportTask = nil
                 removeExportedPackage()
@@ -235,10 +243,12 @@ struct ShareRecorderHostSheet: View {
     }
 
     private func startHost() async {
+        hostStartGeneration &+= 1
+        let generation = hostStartGeneration
         errorMessage = nil
         copiedKey = false
         await appState.runStartupRecoveryIfNeeded(modelContainer: modelContext.container)
-        guard !isSheetDismissed else { return }
+        guard generation == hostStartGeneration && !isSheetDismissed else { return }
         guard !appState.requiresGlobalFlightQuarantine else {
             isHosting = false
             errorMessage = appState.importRecoveryError ?? "Startup recovery quarantine blocks sharing."
@@ -248,26 +258,44 @@ struct ShareRecorderHostSheet: View {
         server = targetServer
         do {
             let port = try await targetServer.start(port: 0)
-            guard !isSheetDismissed && !appState.requiresGlobalFlightQuarantine else {
+            guard generation == hostStartGeneration && !isSheetDismissed && !appState.requiresGlobalFlightQuarantine else {
                 await targetServer.stop()
-                isHosting = false
-                listeningPort = 0
-                pairingSecret = ""
-                if appState.requiresGlobalFlightQuarantine {
-                    errorMessage = appState.importRecoveryError ?? "Startup recovery quarantine blocks sharing."
+                if generation == hostStartGeneration {
+                    isHosting = false
+                    listeningPort = 0
+                    pairingSecret = ""
+                    if appState.requiresGlobalFlightQuarantine {
+                        errorMessage = appState.importRecoveryError ?? "Startup recovery quarantine blocks sharing."
+                    }
                 }
                 return
             }
-            pairingSecret = await targetServer.currentPIN
+            let pin = await targetServer.currentPIN
+            guard generation == hostStartGeneration && !isSheetDismissed && !appState.requiresGlobalFlightQuarantine else {
+                await targetServer.stop()
+                if generation == hostStartGeneration {
+                    isHosting = false
+                    listeningPort = 0
+                    pairingSecret = ""
+                    if appState.requiresGlobalFlightQuarantine {
+                        errorMessage = appState.importRecoveryError ?? "Startup recovery quarantine blocks sharing."
+                    }
+                }
+                return
+            }
+            pairingSecret = pin
             listeningPort = port
             isHosting = true
         } catch {
-            isHosting = false
-            errorMessage = error.localizedDescription
+            if generation == hostStartGeneration {
+                isHosting = false
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     private func stopHost() async {
+        hostStartGeneration &+= 1
         await server?.stop()
         isHosting = false
         listeningPort = 0
@@ -291,6 +319,8 @@ struct ShareRecorderHostSheet: View {
                 let verified = try await OpenEFBPackageExporter.exportVerifiedPackage(
                     bundleURL: bundle.bundleURL,
                     toDirectory: exportRoot,
+                    expectedFlightID: bundle.flightID,
+                    expectedSessionID: bundle.sessionID,
                     validateFlightAllowed: validator
                 )
                 guard !Task.isCancelled && !isSheetDismissed else {

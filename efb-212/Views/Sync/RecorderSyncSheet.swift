@@ -54,6 +54,7 @@ final class RecorderSyncController {
     }
 
     func connectAndListBundles() async {
+        guard importingSessionID == nil else { return }
         connectionGeneration += 1
         let generation = connectionGeneration
 
@@ -262,6 +263,7 @@ struct RecorderSyncSheet: View {
                     .disabled(
                         LocalSyncSecurity.normalizePairingSecret(controller.pin).count < 8
                             || controller.isLoadingBundles
+                            || controller.importingSessionID != nil
                             || (controller.selectedPeer == nil && controller.manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     )
                 }

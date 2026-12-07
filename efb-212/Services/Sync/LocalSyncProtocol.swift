@@ -295,9 +295,13 @@ nonisolated enum LocalSyncSecurity {
     /// Validate all manifest entries have safe names, nonnegative sizes, and Int64-safe total.
     static func validatedTotalBytes(for files: [BundleFileEntry]) throws -> Int64 {
         var total: Int64 = 0
+        var seenNames = Set<String>()
         for entry in files {
             guard isSafeBundleComponent(entry.name) else {
                 throw LocalSyncError.invalidFileName(entry.name)
+            }
+            guard seenNames.insert(entry.name.lowercased()).inserted else {
+                throw LocalSyncError.badRequest("Duplicate destination filename in manifest: \(entry.name)")
             }
             guard entry.bytes >= 0 else {
                 throw LocalSyncError.badRequest("Negative file size for \(entry.name)")
@@ -349,7 +353,7 @@ nonisolated final class BundleDestinationCoordinator: Sendable {
     }
 
     private func acquireEntry(for url: URL) -> (key: String, entry: LockEntry) {
-        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path.lowercased()
         guardLock.lock()
         defer { guardLock.unlock() }
         let entry: LockEntry

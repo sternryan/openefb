@@ -47,7 +47,7 @@ struct LocalSyncServerLifecycleTests {
         )
 
         // 1. FlightID collision rejected on P2P download & AirDrop stage
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, pin: pairingSecret, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, pin: pairingSecret, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let target = LocalSyncTarget.endpoint(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
         let client = LocalSyncClient()
@@ -149,7 +149,7 @@ struct LocalSyncServerLifecycleTests {
 
         let installedLatch = SyncTestLatch()
         let deferredStartLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
-        let server = LocalSyncServer(bundlesRootURL: dir, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: dir, advertiseBonjour: false, isFlightShareable: { _ in true })
         await server.setDeferListenerStartForTesting { startBlock in
             deferredStartLock.withLock { $0 = startBlock }
         }
@@ -157,13 +157,25 @@ struct LocalSyncServerLifecycleTests {
             installedLatch.signal()
         }
 
+        let startSettledLatch = SyncTestLatch()
         let startTask = Task {
-            try await server.start(port: 0)
+            defer { startSettledLatch.signal() }
+            return try await server.start(port: 0)
         }
 
-        #expect(await installedLatch.wait(timeoutSeconds: 3.0) == true)
+        guard await installedLatch.wait(timeoutSeconds: 3.0) else {
+            startTask.cancel()
+            await server.stop()
+            Issue.record("Timed out waiting for startup continuation installation")
+            return
+        }
         #expect(deferredStartLock.withLock { $0 != nil })
         await server.stop()
+        guard await startSettledLatch.wait(timeoutSeconds: 3.0) else {
+            startTask.cancel()
+            Issue.record("startTask hung after stop()")
+            return
+        }
 
         do {
             _ = try await startTask.value
@@ -186,7 +198,8 @@ struct LocalSyncServerLifecycleTests {
         let server = LocalSyncServer(
             bundlesRootURL: serverRoot,
             serviceName: uniqueName,
-            advertiseBonjour: true
+            advertiseBonjour: true,
+            isFlightShareable: { _ in true }
         )
         let port = try await server.start(port: 0)
         #expect(port > 0)
@@ -241,7 +254,7 @@ struct LocalSyncServerLifecycleTests {
         let loadedOrig = try FlightBundleReader.read(bundleURL: bundleURL, verifyChecksums: true)
         let expectedNames = Set(loadedOrig.files.map(\.name))
 
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
 
@@ -287,7 +300,7 @@ struct LocalSyncServerLifecycleTests {
 
         let scanStarted = SyncTestLatch()
         let allowScanFinish = SyncTestLatch()
-        let server = LocalSyncServer(bundlesRootURL: dir, advertiseBonjour: true)
+        let server = LocalSyncServer(bundlesRootURL: dir, advertiseBonjour: true, isFlightShareable: { _ in true })
         await server.setOnBeforeBonjourScanHook {
             scanStarted.signal()
             await allowScanFinish.wait()
@@ -313,7 +326,7 @@ struct LocalSyncServerLifecycleTests {
         let enteredScan = SyncTestLatch()
         let releaseScan = SyncTestLatch()
         let scanCount = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let server = LocalSyncServer(bundlesRootURL: dir, advertiseBonjour: true)
+        let server = LocalSyncServer(bundlesRootURL: dir, advertiseBonjour: true, isFlightShareable: { _ in true })
         await server.setOnBeforeBonjourScanHook {
             scanCount.withLock { $0 += 1 }
             enteredScan.signal()
@@ -343,21 +356,27 @@ struct LocalSyncServerLifecycleTests {
         #expect(scanCount.withLock { $0 } == 1)
         #expect(await server.isRunning == false)
 
-        // Stale connection + delayed old failure/transfer callbacks across stop & restart must NOT affect new session
+        // Stale connection + delayed old failure/transfer/PIN callbacks across stop & restart must NOT affect new session
         await server.setOnBeforeBonjourScanHook(nil)
-        let staleSessionID = UUID()
         let port1 = try await server.start(port: 0)
         try #require(port1 > 0)
+        let staleSessionID = await server.currentSessionIDForTesting
         await server.stop()
         _ = try await server.start(port: 0)
+        let currentPIN = await server.currentPIN
 
         let dummyConn = NWConnection(to: .hostPort(host: "127.0.0.1", port: 1), using: .tcp)
         await server.acceptConnection(dummyConn, from: nil)
+        let stalePINResult = await server.checkAndRecordPIN("00000000", sessionID: staleSessionID)
+        #expect(stalePINResult == .unauthorized)
         await server.recordFailedPINAttempt(sessionID: staleSessionID)
         await server.incrementTransfers(sessionID: staleSessionID)
+        let countAfterStaleIncrement = await server.activeTransferCount
+        #expect(countAfterStaleIncrement == 0)
         await server.decrementTransfers(sessionID: staleSessionID)
         #expect(await server.failedPINAttemptCount == 0)
         #expect(await server.activeTransferCount == 0)
+        #expect(await server.checkAndRecordPIN(currentPIN, sessionID: await server.currentSessionIDForTesting) == .authorized)
         await server.stop()
         #expect(await server.isRunning == false)
     }
@@ -379,7 +398,7 @@ struct LocalSyncServerLifecycleTests {
         bytes[bytes.count - 1] ^= 0xFF // Same byte length, flipped last byte after sealing!
         try bytes.write(to: chunkURL)
 
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
 
@@ -444,6 +463,92 @@ struct LocalSyncServerLifecycleTests {
             #expect(!String(decoding: resp.body, as: UTF8.self).contains("Internal Server Error"))
         } catch {
             // Connection abort before EOF is expected when streamFileResponse cancels mid-body; ensure not JSON error
+        }
+    }
+
+    @Test func r22ServerFailureTeardownUnreadableRootAndAdmissionCap() async throws {
+        let dir = try makeTempDir("r22-server-guards")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let serverRoot = dir.appendingPathComponent("Server", isDirectory: true)
+        try FileManager.default.createDirectory(at: serverRoot, withIntermediateDirectories: true)
+        _ = try await createSealedBundle(
+            at: serverRoot, flightID: UUID(), sessionID: "20261206T235930Z_R22S",
+            tail: "N922S", startedAt: Date(timeIntervalSince1970: 1_761_900_000), amplitude: 350
+        )
+
+        // 1. Admission cap cancels excess connections while active slow-header connections stay open
+        let server = LocalSyncServer(
+            bundlesRootURL: serverRoot,
+            advertiseBonjour: false,
+            maxConcurrentConnections: 2,
+            headerReadTimeoutSeconds: 5.0,
+            isFlightShareable: { _ in true }
+        )
+        let port = try await server.start(port: 0)
+        let pin = await server.currentPIN
+        try #require(port > 0)
+
+        let q = DispatchQueue(label: "openefb.test.r22-cap")
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+        var slowConns: [NWConnection] = []
+        defer { for c in slowConns { c.cancel() } }
+
+        for _ in 0..<2 {
+            let conn = NWConnection(to: endpoint, using: LocalSyncSecurity.makeTLSParameters(pin: pin))
+            let ready = SyncTestLatch()
+            conn.stateUpdateHandler = { st in
+                if case .ready = st { ready.signal() }
+                else if case .failed = st { ready.signal() }
+            }
+            conn.start(queue: q)
+            slowConns.append(conn)
+            try #require(await ready.wait(timeoutSeconds: 3.0))
+        }
+
+        // Wait briefly for server actor to register both accepted connections
+        let capDeadline = ContinuousClock.now + .seconds(2)
+        while await server.activeConnectionCount < 2 && ContinuousClock.now < capDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await server.activeConnectionCount == 2)
+
+        // 3rd request MUST fail because admission cap (2) rejects it immediately
+        let client = LocalSyncClient(ioTimeoutSeconds: 2.0)
+        await #expect(throws: Error.self) {
+            _ = try await client.checkHealth(target: .endpoint(endpoint), pin: pin)
+        }
+
+        // Listener failure tears down active connections and resets running/transfer state cleanly
+        await server.simulateListenerFailureForTesting()
+        #expect(await server.isRunning == false)
+        #expect(await server.activeConnectionCount == 0)
+        #expect(await server.activeTransferCount == 0)
+        for c in slowConns { c.cancel() }
+        slowConns.removeAll()
+
+        // 2. Unreadable bundlesRootURL returns HTTP 500 on /v1/health and /v1/bundles instead of 200 empty
+        let unreadableRoot = dir.appendingPathComponent("Unreadable", isDirectory: true)
+        try FileManager.default.createDirectory(at: unreadableRoot, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableRoot.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unreadableRoot.path) }
+
+        let errServer = LocalSyncServer(
+            bundlesRootURL: unreadableRoot,
+            advertiseBonjour: false,
+            isFlightShareable: { _ in true }
+        )
+        let errPort = try await errServer.start(port: 0)
+        let errPin = await errServer.currentPIN
+        do {
+            let healthResp = try await rawTLSRequest(port: errPort, tlsPin: errPin, rawPath: "/v1/health")
+            #expect(healthResp.status == 500)
+            let bundlesResp = try await rawTLSRequest(port: errPort, tlsPin: errPin, rawPath: "/v1/bundles")
+            #expect(bundlesResp.status == 500)
+            await errServer.stop()
+        } catch {
+            await errServer.stop()
+            throw error
         }
     }
 }

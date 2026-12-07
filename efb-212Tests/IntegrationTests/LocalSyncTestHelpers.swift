@@ -21,7 +21,11 @@ import Testing
 @testable import efb_212
 
 final class StubSyncURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    private static let handlerLock = OSAllocatedUnfairLock<((URLRequest) throws -> (HTTPURLResponse, Data))?>(initialState: nil)
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))? {
+        get { handlerLock.withLock { $0 } }
+        set { handlerLock.withLock { $0 = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -45,7 +49,7 @@ final class StubSyncURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class SyncTestLatch: Sendable {
-    private let state = OSAllocatedUnfairLock<(signaled: Bool, waiters: [CheckedContinuation<Void, Never>])>(
+    private let state = OSAllocatedUnfairLock<(signaled: Bool, waiters: [(id: UUID, cont: CheckedContinuation<Void, Never>)])>(
         initialState: (false, [])
     )
 
@@ -54,31 +58,41 @@ final class SyncTestLatch: Sendable {
     }
 
     func signal() {
-        let waiters = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+        let waiters = state.withLock { s -> [(id: UUID, cont: CheckedContinuation<Void, Never>)] in
             s.signaled = true
             let w = s.waiters
             s.waiters.removeAll()
             return w
         }
-        for waiter in waiters { waiter.resume() }
+        for waiter in waiters { waiter.cont.resume() }
     }
 
     func wait() async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            let ready = state.withLock { s -> Bool in
-                if s.signaled { return true }
-                s.waiters.append(cont)
-                return false
+        if isSignaled || Task.isCancelled { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let ready = state.withLock { s -> Bool in
+                    if s.signaled || Task.isCancelled { return true }
+                    s.waiters.append((waiterID, cont))
+                    return false
+                }
+                if ready { cont.resume() }
             }
-            if ready { cont.resume() }
+        } onCancel: {
+            let cancelledCont = state.withLock { s -> CheckedContinuation<Void, Never>? in
+                guard let idx = s.waiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                return s.waiters.remove(at: idx).cont
+            }
+            cancelledCont?.resume()
         }
     }
 
     func wait(timeoutSeconds: TimeInterval) async -> Bool {
         if isSignaled { return true }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        let deadline = ContinuousClock.now + .milliseconds(Int64(max(0.01, timeoutSeconds) * 1000))
         while !isSignaled {
-            if Date() >= deadline {
+            if Task.isCancelled || ContinuousClock.now >= deadline {
                 return isSignaled
             }
             try? await Task.sleep(for: .milliseconds(10))
@@ -166,12 +180,22 @@ func directoryFileMap(at root: URL) throws -> [String: Data] {
     }
     var map: [String: Data] = [:]
     while let item = enumerator.nextObject() as? URL {
-        let values = try item.resourceValues(forKeys: [.isRegularFileKey])
+        let values = try item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if values.isSymbolicLink == true {
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: item.path)
+            let itemPath = item.standardizedFileURL.path
+            let relPath = itemPath.hasPrefix(rootPrefix)
+                ? String(itemPath.dropFirst(rootPrefix.count))
+                : item.lastPathComponent
+            map[relPath] = Data("SYMLINK:\(target)".utf8)
+            continue
+        }
         guard values.isRegularFile == true else { continue }
         let canonicalItem = item.standardizedFileURL.resolvingSymlinksInPath()
-        let relPath = canonicalItem.path.hasPrefix(rootPrefix)
-            ? String(canonicalItem.path.dropFirst(rootPrefix.count))
-            : canonicalItem.lastPathComponent
+        guard canonicalItem.path.hasPrefix(rootPrefix) else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let relPath = String(canonicalItem.path.dropFirst(rootPrefix.count))
         map[relPath] = try Data(contentsOf: canonicalItem)
     }
     if let enumerationError = enumerationErrorLock.withLock({ $0 }) {
@@ -273,6 +297,14 @@ func createSealedBundle(
     return (writer.sessionID, writer.bundleURL)
 }
 
+private func isHTTPStatus200(_ statusLine: String) -> Bool {
+    let parts = statusLine.split(separator: " ", omittingEmptySubsequences: true)
+    guard parts.count >= 2, parts[0].hasPrefix("HTTP/"), let code = Int(parts[1]) else {
+        return false
+    }
+    return code == 200
+}
+
 func probeCleartextHTTP200(port: UInt16, rawRequest: String) async -> Bool {
     let conn = NWConnection(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!), using: .tcp)
     let q = DispatchQueue(label: "openefb.test.cleartext-probe")
@@ -325,14 +357,15 @@ func probeCleartextHTTP200(port: UInt16, rawRequest: String) async -> Bool {
                             s.settled = true
                             s.timer?.cancel()
                             s.timer = nil
-                            return String(data: s.buffer, encoding: .utf8)?.contains("200 OK") ?? false
+                            let firstLine = (String(data: s.buffer, encoding: .utf8) ?? "").components(separatedBy: "\r\n").first ?? ""
+                            return isHTTPStatus200(firstLine)
                         }
                         if let lineEnd = s.buffer.range(of: Data([0x0D, 0x0A])) {
                             let statusLine = String(data: s.buffer.subdata(in: 0..<lineEnd.lowerBound), encoding: .utf8) ?? ""
                             s.settled = true
                             s.timer?.cancel()
                             s.timer = nil
-                            return statusLine.contains("200 OK")
+                            return isHTTPStatus200(statusLine)
                         }
                         return nil
                     }
@@ -347,8 +380,8 @@ func probeCleartextHTTP200(port: UInt16, rawRequest: String) async -> Bool {
                         s.settled = true
                         s.timer?.cancel()
                         s.timer = nil
-                        let text = String(data: s.buffer, encoding: .utf8) ?? ""
-                        return text.contains("200 OK")
+                        let firstLine = (String(data: s.buffer, encoding: .utf8) ?? "").components(separatedBy: "\r\n").first ?? ""
+                        return isHTTPStatus200(firstLine)
                     }
                     if let finalResult {
                         cont.resume(returning: finalResult)

@@ -26,7 +26,9 @@ actor LocalSyncServer {
     private let serviceName: String
     private let advertiseBonjour: Bool
     private let maxFailedPINAttempts: Int
-    private let isFlightShareable: (@Sendable (UUID) async -> Bool)?
+    private let maxConcurrentConnections: Int
+    private let headerReadTimeoutSeconds: TimeInterval
+    private let isFlightShareable: @Sendable (UUID) async -> Bool
     private let onWaitingForDestinationLock: (@Sendable () -> Void)?
     private let onHTTPRequestPath: (@Sendable (String) -> Void)?
     private let queue = DispatchQueue(label: "openefb.local-sync.server", qos: .userInitiated)
@@ -44,6 +46,8 @@ actor LocalSyncServer {
     private(set) var isRunning: Bool = false
 
     var failedPINAttemptCount: Int { failedPINAttempts }
+    var activeConnectionCount: Int { activeConnections.count }
+    var currentSessionIDForTesting: UUID { currentSessionID }
     var hasInFlightStart: Bool { inFlightStartTask != nil }
 
     /// Test hooks for deterministic startup concurrency testing.
@@ -75,7 +79,9 @@ actor LocalSyncServer {
         serviceName: String = "OpenEFB Recorder",
         advertiseBonjour: Bool = true,
         maxFailedPINAttempts: Int = 5,
-        isFlightShareable: (@Sendable (UUID) async -> Bool)? = nil,
+        maxConcurrentConnections: Int = 32,
+        headerReadTimeoutSeconds: TimeInterval = 15,
+        isFlightShareable: @escaping @Sendable (UUID) async -> Bool,
         onWaitingForDestinationLock: (@Sendable () -> Void)? = nil,
         onHTTPRequestPath: (@Sendable (String) -> Void)? = nil
     ) {
@@ -85,12 +91,19 @@ actor LocalSyncServer {
         self.serviceName = serviceName
         self.advertiseBonjour = advertiseBonjour
         self.maxFailedPINAttempts = max(1, maxFailedPINAttempts)
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.headerReadTimeoutSeconds = max(0.05, headerReadTimeoutSeconds)
         self.isFlightShareable = isFlightShareable
         self.onWaitingForDestinationLock = onWaitingForDestinationLock
         self.onHTTPRequestPath = onHTTPRequestPath
     }
 
-    func checkAndRecordPIN(_ providedPIN: String) -> PINCheckResult {
+    func checkAndRecordPIN(_ providedPIN: String, sessionID: UUID? = nil) -> PINCheckResult {
+        if let sessionID {
+            guard self.isRunning, self.currentSessionID == sessionID else {
+                return .unauthorized
+            }
+        }
         if failedPINAttempts >= maxFailedPINAttempts {
             return .lockedOut
         }
@@ -163,7 +176,7 @@ actor LocalSyncServer {
             guard self.pendingStartupID == startupID else {
                 throw LocalSyncError.serverFailed("Server stopped during startup")
             }
-            let bundleCount = await listSealedBundles().count
+            let bundleCount = (try? await listSealedBundles().count) ?? 0
             guard self.pendingStartupID == startupID else {
                 throw LocalSyncError.serverFailed("Server stopped during startup")
             }
@@ -260,6 +273,10 @@ actor LocalSyncServer {
     }
 
     func stop() {
+        teardownActiveSession()
+    }
+
+    private func teardownActiveSession() {
         // Rotate session identity BEFORE settling and cancelling so delayed callbacks from prior session are ignored
         currentSessionID = UUID()
         // Settle any awaiting start() continuation BEFORE detaching callbacks and cancelling listener
@@ -295,7 +312,7 @@ actor LocalSyncServer {
 
     func refreshBonjourTXTRecord() async {
         guard advertiseBonjour, let listener else { return }
-        let count = await listSealedBundles().count
+        let count = (try? await listSealedBundles().count) ?? 0
         listener.service = NWListener.Service(
             name: serviceName,
             type: LocalSyncConstants.serviceType,
@@ -307,11 +324,13 @@ actor LocalSyncServer {
         )
     }
 
-    private func handleListenerFailure(for sourceListener: NWListener?) {
+    func simulateListenerFailureForTesting() {
+        handleListenerFailure(for: listener)
+    }
+
+    func handleListenerFailure(for sourceListener: NWListener?) {
         guard let sourceListener, self.listener === sourceListener else { return }
-        listener = nil
-        listeningPort = 0
-        isRunning = false
+        teardownActiveSession()
     }
 
     func recordFailedPINAttempt(sessionID: UUID) {
@@ -326,7 +345,8 @@ actor LocalSyncServer {
         guard let sourceListener,
               self.listener === sourceListener,
               self.isRunning,
-              failedPINAttempts < maxFailedPINAttempts else {
+              failedPINAttempts < maxFailedPINAttempts,
+              activeConnections.count < maxConcurrentConnections else {
             connection.cancel()
             return
         }
@@ -357,6 +377,7 @@ actor LocalSyncServer {
         let rootURL = bundlesRootURL
         let serverQueue = queue
         let shareGate = isFlightShareable
+        let headerTimeout = headerReadTimeoutSeconds
         let lockWaitHook = onWaitingForDestinationLock
         let reqHook = onHTTPRequestPath
         let serverLogger = logger
@@ -376,9 +397,10 @@ actor LocalSyncServer {
                 connection: connection,
                 queue: serverQueue,
                 bundlesRootURL: rootURL,
+                headerTimeoutSeconds: headerTimeout,
                 logger: serverLogger,
                 pinValidator: { provided in
-                    await self.checkAndRecordPIN(provided)
+                    await self.checkAndRecordPIN(provided, sessionID: sessionID)
                 },
                 isFlightShareable: shareGate,
                 onWaitingForDestinationLock: lockWaitHook,
@@ -404,22 +426,24 @@ actor LocalSyncServer {
 
     // MARK: - Bundle Inventory
 
-    private func listSealedBundles() async -> [LocalSyncBundleSummary] {
-        await Self.scanSealedBundles(at: bundlesRootURL, isFlightShareable: isFlightShareable)
+    private func listSealedBundles() async throws -> [LocalSyncBundleSummary] {
+        try await Self.scanSealedBundles(at: bundlesRootURL, isFlightShareable: isFlightShareable)
     }
 
     private nonisolated static func scanSealedBundles(
         at rootURL: URL,
-        isFlightShareable: (@Sendable (UUID) async -> Bool)?
-    ) async -> [LocalSyncBundleSummary] {
+        isFlightShareable: @Sendable (UUID) async -> Bool
+    ) async throws -> [LocalSyncBundleSummary] {
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(
+        var rootIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: rootURL.path, isDirectory: &rootIsDir), rootIsDir.boolValue else {
+            return []
+        }
+        let dirs = try fm.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
+        )
 
         var items: [LocalSyncBundleSummary] = []
         for dir in dirs {
@@ -434,7 +458,7 @@ actor LocalSyncServer {
                     return loaded
                 }
                 guard let loaded = loadedOpt else { return nil }
-                if let isFlightShareable, await !isFlightShareable(loaded.manifest.flightID) {
+                guard await isFlightShareable(loaded.manifest.flightID) else {
                     return nil
                 }
                 return LocalSyncBundleSummary(
@@ -468,15 +492,20 @@ actor LocalSyncServer {
         connection: NWConnection,
         queue: DispatchQueue,
         bundlesRootURL: URL,
+        headerTimeoutSeconds: TimeInterval,
         logger: Logger,
         pinValidator: @Sendable (String) async -> PINCheckResult,
-        isFlightShareable: (@Sendable (UUID) async -> Bool)?,
+        isFlightShareable: @Sendable (UUID) async -> Bool,
         onWaitingForDestinationLock: (@Sendable () -> Void)? = nil,
         onHTTPRequestPath: (@Sendable (String) -> Void)? = nil
     ) async {
         defer { connection.cancel() }
         do {
-            guard let request = try await readHTTPRequest(from: connection, queue: queue) else {
+            guard let request = try await readHTTPRequest(
+                from: connection,
+                queue: queue,
+                timeoutSeconds: headerTimeoutSeconds
+            ) else {
                 connection.cancel()
                 return
             }
@@ -521,7 +550,7 @@ actor LocalSyncServer {
             onHTTPRequestPath?(pathOnly)
 
             if pathOnly == "/v1/health" {
-                let bundles = await scanSealedBundles(at: bundlesRootURL, isFlightShareable: isFlightShareable)
+                let bundles = try await scanSealedBundles(at: bundlesRootURL, isFlightShareable: isFlightShareable)
                 let health = LocalSyncHealthResponse(
                     ok: true,
                     schemaVersion: LocalSyncConstants.schemaVersion,
@@ -532,7 +561,7 @@ actor LocalSyncServer {
             }
 
             if pathOnly == "/v1/bundles" {
-                let bundles = await scanSealedBundles(at: bundlesRootURL, isFlightShareable: isFlightShareable)
+                let bundles = try await scanSealedBundles(at: bundlesRootURL, isFlightShareable: isFlightShareable)
                 try await sendJSONResponse(connection: connection, value: bundles)
                 return
             }
@@ -588,7 +617,7 @@ actor LocalSyncServer {
                     case .notFound(let msg):
                         return .notFound(msg)
                     case .loaded(let loaded):
-                        if let isFlightShareable, await !isFlightShareable(loaded.manifest.flightID) {
+                        if await !isFlightShareable(loaded.manifest.flightID) {
                             return .forbidden("Flight is quarantined pending recovery")
                         }
                         return .ok(LocalSyncManifestPayload(manifest: loaded.manifest, files: loaded.files))
@@ -664,7 +693,7 @@ actor LocalSyncServer {
                         }
                         return .notFound(msg)
                     case .candidate(let flightID, let sourceFileURL, let entry):
-                        if let isFlightShareable, await !isFlightShareable(flightID) {
+                        if await !isFlightShareable(flightID) {
                             return .forbidden("Flight is quarantined pending recovery")
                         }
                         let snapshotURL = FileManager.default.temporaryDirectory
@@ -730,16 +759,47 @@ actor LocalSyncServer {
         let headers: [String: String]
     }
 
-    private nonisolated static func readHTTPRequest(
+    private nonisolated static func receiveHeaderChunk(
         from connection: NWConnection,
-        queue: DispatchQueue
-    ) async throws -> ParsedHTTPRequest? {
-        var buffer = Data()
-        let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async throws -> Data? {
+        try Task.checkCancellation()
+        let handlerCancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let lock = OSAllocatedUnfairLock<(settled: Bool, timer: DispatchSourceTimer?)>(initialState: (false, nil))
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + max(0.05, timeoutSeconds))
+                timer.setEventHandler {
+                    let won = lock.withLock { s -> Bool in
+                        guard !s.settled else { return false }
+                        s.settled = true
+                        s.timer = nil
+                        return true
+                    }
+                    if won {
+                        connection.cancel()
+                        cont.resume(throwing: LocalSyncError.networkTimeout)
+                    }
+                }
+                if lock.withLock({ s in guard !s.settled else { return false }; s.timer = timer; return true }) {
+                    timer.resume()
+                }
 
-        while true {
-            let chunk: Data? = try await withCheckedThrowingContinuation { cont in
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, error in
+                    let won = lock.withLock { s -> Bool in
+                        guard !s.settled else { return false }
+                        s.settled = true
+                        s.timer?.cancel()
+                        s.timer = nil
+                        return true
+                    }
+                    guard won else { return }
+                    if handlerCancelled.withLock({ $0 }) || Task.isCancelled {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
                     if let error {
                         cont.resume(throwing: error)
                         return
@@ -755,6 +815,33 @@ actor LocalSyncServer {
                     cont.resume(returning: Data())
                 }
             }
+        } onCancel: {
+            handlerCancelled.withLock { $0 = true }
+            connection.cancel()
+        }
+    }
+
+    private nonisolated static func readHTTPRequest(
+        from connection: NWConnection,
+        queue: DispatchQueue,
+        timeoutSeconds: TimeInterval
+    ) async throws -> ParsedHTTPRequest? {
+        var buffer = Data()
+        let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        let deadline = ContinuousClock.now + .milliseconds(Int64(max(0.05, timeoutSeconds) * 1000))
+
+        while true {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            let remainingSeconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+            guard remainingSeconds > 0 else {
+                connection.cancel()
+                throw LocalSyncError.networkTimeout
+            }
+            let chunk: Data? = try await receiveHeaderChunk(
+                from: connection,
+                queue: queue,
+                timeoutSeconds: remainingSeconds
+            )
 
             guard let chunk else { return nil }
             if chunk.isEmpty { return nil }

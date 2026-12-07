@@ -238,13 +238,28 @@ struct FlightBundleRecoveryTests2 {
 
         do {
             defer { releaseSaveB.signal() }
-            #expect(await processedA.wait(timeoutSeconds: 3.0) == true)
+            guard await processedA.wait(timeoutSeconds: 3.0) else {
+                importTaskB.cancel()
+                scanTask.cancel()
+                Issue.record("Timed out waiting for processedA")
+                return
+            }
 
             // While scan is blocked on flightB after failing flightA, clear flightA after removing its corrupt journal
             try FileManager.default.removeItem(at: corruptJournalA)
             await MainActor.run {
                 appState.clearQuarantine(for: flightA)
             }
+        }
+        let bDoneLatch = SyncTestLatch()
+        let scanDoneLatch = SyncTestLatch()
+        Task { _ = try? await importTaskB.value; bDoneLatch.signal() }
+        Task { _ = await scanTask.value; scanDoneLatch.signal() }
+        guard await bDoneLatch.wait(timeoutSeconds: 3.0), await scanDoneLatch.wait(timeoutSeconds: 3.0) else {
+            importTaskB.cancel()
+            scanTask.cancel()
+            Issue.record("Timed out waiting for importTaskB or scanTask completion")
+            return
         }
         _ = try await importTaskB.value
         let scanReport = await scanTask.value
@@ -505,12 +520,27 @@ struct FlightBundleRecoveryTests2 {
 
         do {
             defer { releaseSaveB.signal() }
-            #expect(await processedA.wait(timeoutSeconds: 3.0) == true)
+            guard await processedA.wait(timeoutSeconds: 3.0) else {
+                importTaskB.cancel()
+                scanTask.cancel()
+                Issue.record("Timed out waiting for processedA in rollback failure test")
+                return
+            }
             await MainActor.run {
                 appState.quarantineFlight(flightA, reason: "Mid-scan rollback failure")
             }
         }
 
+        let bRollbackDoneLatch = SyncTestLatch()
+        let scanRollbackDoneLatch = SyncTestLatch()
+        Task { _ = try? await importTaskB.value; bRollbackDoneLatch.signal() }
+        Task { _ = await scanTask.value; scanRollbackDoneLatch.signal() }
+        guard await bRollbackDoneLatch.wait(timeoutSeconds: 3.0), await scanRollbackDoneLatch.wait(timeoutSeconds: 3.0) else {
+            importTaskB.cancel()
+            scanTask.cancel()
+            Issue.record("Timed out waiting for importTaskB or scanTask in rollback failure test")
+            return
+        }
         _ = try await importTaskB.value
         let report = await scanTask.value
 

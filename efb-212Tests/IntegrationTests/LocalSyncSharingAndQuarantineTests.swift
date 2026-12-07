@@ -82,7 +82,7 @@ struct LocalSyncSharingAndQuarantineTests {
         let serverRoot = dir.appendingPathComponent("P2PServer", isDirectory: true)
         try FileManager.default.createDirectory(at: serverRoot, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: rev1Bundle, to: serverRoot.appendingPathComponent(sharedSession, isDirectory: true))
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
 
@@ -206,6 +206,7 @@ struct LocalSyncSharingAndQuarantineTests {
         let server = LocalSyncServer(
             bundlesRootURL: serverBundles,
             advertiseBonjour: false,
+            isFlightShareable: { _ in true },
             onHTTPRequestPath: { path in
                 requestPathsLock.withLock { $0.append(path) }
             }
@@ -375,7 +376,7 @@ struct LocalSyncSharingAndQuarantineTests {
 
         // 2. P2P entry point fails SwiftData save -> saved bundle manifest, SwiftData record, GRDB telemetry, and WAV MUST ALSO stay rolled back to Rev 1!
         try FileManager.default.copyItem(at: rev2, to: serverBundles.appendingPathComponent(sharedSession, isDirectory: true))
-        let server = LocalSyncServer(bundlesRootURL: serverBundles, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverBundles, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
 

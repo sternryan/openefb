@@ -22,7 +22,7 @@ struct LocalSyncTransportTests {
         }
 
         // Ephemeral 128-bit secret is generated automatically and rotates on restart
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, maxFailedPINAttempts: 5)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, maxFailedPINAttempts: 5, isFlightShareable: { _ in true })
         let firstPort = try await server.start(port: 0)
         let secret1 = await server.currentPIN
         #expect(LocalSyncSecurity.normalizePairingSecret(secret1).count == 26)
@@ -183,20 +183,22 @@ struct LocalSyncTransportTests {
         // Use sibling directories sharing the exact same parent directory as well
         let flatSiblingA = clientRoot.appendingPathComponent("flat-A-\(sessionID)", isDirectory: true)
         let flatSiblingB = clientRoot.appendingPathComponent("flat-B-\(sessionID)", isDirectory: true)
-        let siblingResults = try await withThrowingTaskGroup(of: LoadedFlightBundle.self) { group in
+        let siblingResults = try await withThrowingTaskGroup(of: (dest: URL, bundle: LoadedFlightBundle).self) { group in
             group.addTask {
-                try await client.downloadBundle(sessionID: sessionID, target: target, pin: pairingSecret, into: flatSiblingA, validateFlightAllowed: { _ in })
+                (flatSiblingA, try await client.downloadBundle(sessionID: sessionID, target: target, pin: pairingSecret, into: flatSiblingA, validateFlightAllowed: { _ in }))
             }
             group.addTask {
-                try await client.downloadBundle(sessionID: sessionID, target: target, pin: pairingSecret, into: flatSiblingB, validateFlightAllowed: { _ in })
+                (flatSiblingB, try await client.downloadBundle(sessionID: sessionID, target: target, pin: pairingSecret, into: flatSiblingB, validateFlightAllowed: { _ in }))
             }
-            var outs: [LoadedFlightBundle] = []
-            for try await b in group { outs.append(b) }
+            var outs: [(dest: URL, bundle: LoadedFlightBundle)] = []
+            for try await pair in group { outs.append(pair) }
             return outs
         }
         #expect(siblingResults.count == 2)
-        for res in siblingResults {
-            for chunk in res.chunks {
+        for pair in siblingResults {
+            #expect(pair.bundle.directoryURL.standardizedFileURL.path == pair.dest.standardizedFileURL.path)
+            for chunk in pair.bundle.chunks {
+                #expect(chunk.fileURL.deletingLastPathComponent().standardizedFileURL.path == pair.dest.standardizedFileURL.path)
                 #expect(FileManager.default.fileExists(atPath: chunk.fileURL.path))
                 #expect((try Data(contentsOf: chunk.fileURL)).count == Int(chunk.bytes))
             }
@@ -403,7 +405,7 @@ struct LocalSyncTransportTests {
         StubSyncURLProtocol.handler = nil
 
         // Host-wide failed handshake lockout across connections: prove valid PIN succeeds BEFORE and AFTER 4 bad attempts (threshold - 1)!
-        let server = LocalSyncServer(bundlesRootURL: dir, pin: secret, advertiseBonjour: false, maxFailedPINAttempts: 5)
+        let server = LocalSyncServer(bundlesRootURL: dir, pin: secret, advertiseBonjour: false, maxFailedPINAttempts: 5, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let target = LocalSyncTarget.endpoint(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
         #expect((try await client.checkHealth(target: target, pin: secret)).ok == true)
@@ -461,7 +463,7 @@ struct LocalSyncTransportTests {
         try FileManager.default.copyItem(at: existing, to: dest)
         let existingMap = try directoryFileMap(at: dest)
 
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
 
@@ -623,12 +625,12 @@ struct LocalSyncTransportTests {
                 return error
             }
         }
-        #expect(await queuedLatch.wait(timeoutSeconds: 3.0) == true)
+        try #require(await queuedLatch.wait(timeoutSeconds: 3.0))
         queuedTask.cancel()
         let cancelledBeforeRelease = await cancelCompletedLatch.wait(timeoutSeconds: 3.0)
         await AsyncDestinationLock.shared.release(lockLease)
         ownerReleased = true
-        #expect(cancelledBeforeRelease == true)
+        try #require(cancelledBeforeRelease)
         let queuedErr = await queuedTask.value
         #expect(queuedErr is CancellationError)
 
@@ -684,9 +686,12 @@ struct LocalSyncTransportTests {
                 let firstLine = req.components(separatedBy: "\r\n").first ?? ""
                 let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? ""
                 if path.contains("/v1/health") {
-                    let padding = String(repeating: "a", count: LocalSyncConstants.maxResponseHeaderBytes - 120)
+                    let padding = String(repeating: "a", count: LocalSyncConstants.maxResponseHeaderBytes - 95)
                     let body = Data("{\"ok\":true,\"schema_version\":1,\"bundle_count\":0}".utf8)
-                    var resp = Data("HTTP/1.1 200 OK\r\nX-Pad: \(padding)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                    let hdr = Data("HTTP/1.1 200 OK\r\nX-Pad: \(padding)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                    precondition(hdr.count - 4 <= LocalSyncConstants.maxResponseHeaderBytes)
+                    precondition(hdr.count - 4 + body.count > LocalSyncConstants.maxResponseHeaderBytes)
+                    var resp = hdr
                     resp.append(body)
                     conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
                     return
@@ -832,7 +837,7 @@ struct LocalSyncTransportTests {
         let partSymlink = stagingDir.appendingPathComponent("\(chunkName).part")
         try FileManager.default.createSymbolicLink(at: partSymlink, withDestinationURL: sentinelURL)
 
-        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false)
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
         let port = try await server.start(port: 0)
         let pin = await server.currentPIN
         do {
@@ -864,13 +869,22 @@ struct LocalSyncTransportTests {
             acquiredRealA.signal()
             await AsyncDestinationLock.shared.release(l2)
         }
-        #expect(await queuedRealA.wait(timeoutSeconds: 3.0) == true)
+        guard await queuedRealA.wait(timeoutSeconds: 3.0) else {
+            waiterTask.cancel()
+            await AsyncDestinationLock.shared.release(leaseA)
+            Issue.record("Timed out waiting for waiterTask to queue on realA")
+            return
+        }
 
         // Retarget symlink alias -> realB while realA lease is still held
         try FileManager.default.removeItem(at: alias)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: realB)
         await AsyncDestinationLock.shared.release(leaseA)
-        #expect(await acquiredRealA.wait(timeoutSeconds: 3.0) == true)
+        guard await acquiredRealA.wait(timeoutSeconds: 3.0) else {
+            waiterTask.cancel()
+            Issue.record("Timed out waiting for waiterTask to acquire realA after releasing retargeted leaseA")
+            return
+        }
         try await waiterTask.value
     }
 
@@ -912,5 +926,178 @@ struct LocalSyncTransportTests {
         browser.start()
         #expect(browser.isBrowsing == true)
         browser.stop()
+    }
+
+    @Test func r22TransportAndClientHardeningGuards() async throws {
+        let dir = try makeTempDir("r22-client-guards")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Duplicate and case-alias destination filenames rejected
+        let dupEntries = [
+            BundleFileEntry(name: "chunk-00000000.wav", bytes: 100, sha256: String(repeating: "a", count: 64)),
+            BundleFileEntry(name: "CHUNK-00000000.WAV", bytes: 100, sha256: String(repeating: "b", count: 64))
+        ]
+        #expect(throws: LocalSyncError.self) {
+            _ = try LocalSyncSecurity.validatedTotalBytes(for: dupEntries)
+        }
+
+        let serverRoot = dir.appendingPathComponent("Server", isDirectory: true)
+        let srcSwap = dir.appendingPathComponent("SrcSwap", isDirectory: true)
+        try FileManager.default.createDirectory(at: serverRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: srcSwap, withIntermediateDirectories: true)
+
+        let flightA = UUID()
+        let flightB = UUID()
+        let sessionID = "20261206T235800Z_R22C"
+        let t0 = Date(timeIntervalSince1970: 1_761_800_000)
+        let (_, bundleA) = try await createSealedBundle(at: serverRoot, flightID: flightA, sessionID: sessionID, tail: "N922A", startedAt: t0, amplitude: 320)
+        let (_, bundleB) = try await createSealedBundle(at: srcSwap, flightID: flightB, sessionID: sessionID, tail: "N922B", startedAt: t0, amplitude: 640)
+
+        let server = LocalSyncServer(bundlesRootURL: serverRoot, advertiseBonjour: false, isFlightShareable: { _ in true })
+        let port = try await server.start(port: 0)
+        let pin = await server.currentPIN
+        let target = LocalSyncTarget.endpoint(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
+        let client = LocalSyncClient(ioTimeoutSeconds: 5.0)
+
+        do {
+            // 2. validateFlightAllowed rejection propagates cleanly and preserves existing destination bytes
+            struct PolicyDenied: Error, Equatable {}
+            let existingDest = dir.appendingPathComponent("ExistingDest", isDirectory: true)
+            let baselineDest = existingDest.appendingPathComponent(sessionID, isDirectory: true)
+            try FileManager.default.createDirectory(at: existingDest, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: bundleA, to: baselineDest)
+            let beforeMap = try directoryFileMap(at: baselineDest)
+            var checkedFlightID: UUID?
+            await #expect(throws: PolicyDenied()) {
+                _ = try await client.downloadBundle(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: baselineDest,
+                    validateFlightAllowed: { fid in
+                        checkedFlightID = fid
+                        throw PolicyDenied()
+                    }
+                )
+            }
+            #expect(checkedFlightID == flightA)
+            #expect(try directoryFileMap(at: baselineDest) == beforeMap)
+
+            // 3. Immutable import copy tampered at beforeFinalImportCopyRead fails and cleans up copy
+            let importParent = dir.appendingPathComponent("ImportCopyDest", isDirectory: true)
+            let importDest = importParent.appendingPathComponent(sessionID, isDirectory: true)
+            try FileManager.default.createDirectory(at: importParent, withIntermediateDirectories: true)
+            await #expect(throws: LocalSyncError.self) {
+                _ = try await client.downloadBundleForImport(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: importDest,
+                    expectedFlightID: flightA,
+                    validateFlightAllowed: { _ in },
+                    beforeFinalImportCopyRead: { copyURL in
+                        let altManifest = try Data(contentsOf: bundleB.appendingPathComponent("manifest.json"))
+                        try altManifest.write(to: copyURL.appendingPathComponent("manifest.json"), options: .atomic)
+                    }
+                )
+            }
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: importParent.path)
+            #expect(!leftovers.contains { $0.hasPrefix(".import-copy-") })
+            await server.stop()
+        } catch {
+            await server.stop()
+            throw error
+        }
+
+        // 4. Hard-linked .part file on 206 resume writes into a fresh private inode leaving sibling untouched
+        let loaded = try FlightBundleReader.read(bundleURL: bundleA, verifyChecksums: true)
+        let chunkEntry = try #require(loaded.chunks.first)
+        let fullChunkData = try Data(contentsOf: chunkEntry.fileURL)
+        let prefixLen = 1024
+        let suffixData = fullChunkData.subdata(in: prefixLen..<fullChunkData.count)
+        let originalPrefix = fullChunkData.subdata(in: 0..<prefixLen)
+
+        let hardlinkDestRoot = dir.appendingPathComponent("HardlinkResumeDest", isDirectory: true)
+        let hardlinkDest = hardlinkDestRoot.appendingPathComponent(sessionID, isDirectory: true)
+        let stagingDir = LocalSyncClient.stagingDirectory(for: hardlinkDest, sessionID: sessionID)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let siblingURL = dir.appendingPathComponent("external-sibling.dat")
+        try originalPrefix.write(to: siblingURL)
+        let partURL = stagingDir.appendingPathComponent("\(chunkEntry.fileURL.lastPathComponent).part")
+        #expect(Darwin.link(siblingURL.path, partURL.path) == 0)
+
+        let payloadData = try JSONEncoder().encode(LocalSyncManifestPayload(manifest: loaded.manifest, files: loaded.files))
+        let framingMode = OSAllocatedUnfairLock<String>(initialState: "dupCL")
+        let rawSecret = LocalSyncSecurity.generatePairingSecret()
+        let rawListener = try NWListener(using: LocalSyncSecurity.makeTLSParameters(pin: rawSecret), on: .any)
+        let rawReady = SyncTestLatch()
+        let rawPortLock = OSAllocatedUnfairLock<UInt16>(initialState: 0)
+        let rawQueue = DispatchQueue(label: "openefb.test.r22-framing")
+        rawListener.stateUpdateHandler = { [weak rawListener] st in
+            if case .ready = st {
+                rawPortLock.withLock { $0 = rawListener?.port?.rawValue ?? 0 }
+                rawReady.signal()
+            } else if case .failed = st {
+                rawReady.signal()
+            }
+        }
+        rawListener.newConnectionHandler = { conn in
+            conn.start(queue: rawQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                let req = String(data: data ?? Data(), encoding: .utf8) ?? ""
+                let firstLine = req.components(separatedBy: "\r\n").first ?? ""
+                let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+                if path.hasSuffix("/v1/health") {
+                    let mode = framingMode.withLock { $0 }
+                    if mode == "dupCL" {
+                        let body = Data("{\"ok\":true,\"schema_version\":1,\"bundle_count\":0}".utf8)
+                        let resp = Data("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+                        conn.send(content: resp, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+                        return
+                    }
+                    let resp = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n".utf8)
+                    conn.send(content: resp, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                if path.hasSuffix("/manifest") {
+                    let resp = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payloadData.count)\r\nConnection: close\r\n\r\n".utf8) + payloadData
+                    conn.send(content: resp, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                let fileName = URL(fileURLWithPath: path).lastPathComponent
+                if fileName == chunkEntry.fileURL.lastPathComponent {
+                    let resp = Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(prefixLen)-\(fullChunkData.count - 1)/\(fullChunkData.count)\r\nContent-Length: \(suffixData.count)\r\nConnection: close\r\n\r\n".utf8) + suffixData
+                    conn.send(content: resp, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                let fdata = (try? Data(contentsOf: bundleA.appendingPathComponent(fileName))) ?? Data()
+                let resp = Data("HTTP/1.1 200 OK\r\nContent-Length: \(fdata.count)\r\nConnection: close\r\n\r\n".utf8) + fdata
+                conn.send(content: resp, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+        rawListener.start(queue: rawQueue)
+        defer { rawListener.cancel() }
+        try #require(await rawReady.wait(timeoutSeconds: 3.0))
+        let rawTarget = LocalSyncTarget.endpoint(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: rawPortLock.withLock { $0 })!))
+
+        // Duplicate Content-Length and Transfer-Encoding rejected cleanly
+        await #expect(throws: LocalSyncError.self) {
+            _ = try await client.checkHealth(target: rawTarget, pin: rawSecret)
+        }
+        framingMode.withLock { $0 = "te" }
+        await #expect(throws: LocalSyncError.self) {
+            _ = try await client.checkHealth(target: rawTarget, pin: rawSecret)
+        }
+
+        // Complete 206 resume into hardlinkDest; external sibling file MUST retain original prefix bytes
+        let downloaded = try await client.downloadBundle(
+            sessionID: sessionID,
+            target: rawTarget,
+            pin: rawSecret,
+            into: hardlinkDest,
+            validateFlightAllowed: { _ in }
+        )
+        #expect(downloaded.manifest.flightID == flightA)
+        #expect(try Data(contentsOf: siblingURL) == originalPrefix)
     }
 }
