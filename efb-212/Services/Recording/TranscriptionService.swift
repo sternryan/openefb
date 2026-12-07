@@ -33,6 +33,186 @@ nonisolated struct RawChunkTranscriptSegment: Sendable, Equatable {
     let endOffset: TimeInterval
 }
 
+/// Bounded FIFO async channel applying backpressure between PCM feeder and recognizer consumer.
+nonisolated struct BoundedAsyncChannel<Element: Sendable>: AsyncSequence, Sendable {
+    struct AsyncIterator: AsyncIteratorProtocol {
+        private let channel: BoundedAsyncChannel<Element>
+
+        fileprivate init(channel: BoundedAsyncChannel<Element>) {
+            self.channel = channel
+        }
+
+        func next() async -> Element? {
+            await channel.storage.next()
+        }
+    }
+
+    private actor Storage {
+        private let capacity: Int
+        private var queue: [Element] = []
+        private var waitingProducers: [(id: UUID, element: Element, continuation: CheckedContinuation<Bool, Never>)] = []
+        private var cancelledProducerIDs: Set<UUID> = []
+        private var waitingConsumer: CheckedContinuation<Element?, Never>?
+        private var isFinished = false
+        private var isAborted = false
+
+        init(capacity: Int) {
+            self.capacity = Swift.max(1, capacity)
+        }
+
+        func enqueue(_ element: Element, id: UUID, continuation: CheckedContinuation<Bool, Never>) {
+            if cancelledProducerIDs.remove(id) != nil || isFinished || isAborted {
+                continuation.resume(returning: false)
+                return
+            }
+            if let consumer = waitingConsumer {
+                waitingConsumer = nil
+                consumer.resume(returning: element)
+                continuation.resume(returning: true)
+                return
+            }
+            if queue.count < capacity {
+                queue.append(element)
+                continuation.resume(returning: true)
+                return
+            }
+            waitingProducers.append((id: id, element: element, continuation: continuation))
+        }
+
+        func cancelProducer(id: UUID) {
+            if let idx = waitingProducers.firstIndex(where: { $0.id == id }) {
+                let entry = waitingProducers.remove(at: idx)
+                entry.continuation.resume(returning: false)
+            } else {
+                cancelledProducerIDs.insert(id)
+            }
+        }
+
+        func next() async -> Element? {
+            if isAborted { return nil }
+            if !queue.isEmpty {
+                let item = queue.removeFirst()
+                if !waitingProducers.isEmpty && !isAborted {
+                    let producer = waitingProducers.removeFirst()
+                    queue.append(producer.element)
+                    producer.continuation.resume(returning: true)
+                }
+                return item
+            }
+            if !waitingProducers.isEmpty && !isAborted {
+                let producer = waitingProducers.removeFirst()
+                producer.continuation.resume(returning: true)
+                return producer.element
+            }
+            if isFinished { return nil }
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    if isAborted || Task.isCancelled {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    if !queue.isEmpty {
+                        let item = queue.removeFirst()
+                        if !waitingProducers.isEmpty {
+                            let producer = waitingProducers.removeFirst()
+                            queue.append(producer.element)
+                            producer.continuation.resume(returning: true)
+                        }
+                        cont.resume(returning: item)
+                        return
+                    }
+                    if !waitingProducers.isEmpty {
+                        let producer = waitingProducers.removeFirst()
+                        producer.continuation.resume(returning: true)
+                        cont.resume(returning: producer.element)
+                        return
+                    }
+                    if isFinished {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    waitingConsumer = cont
+                }
+            } onCancel: {
+                Task { await cancelWaitingConsumer() }
+            }
+        }
+
+        private func cancelWaitingConsumer() {
+            if let consumer = waitingConsumer {
+                waitingConsumer = nil
+                consumer.resume(returning: nil)
+            }
+        }
+
+        func finish() {
+            guard !isFinished && !isAborted else { return }
+            isFinished = true
+            let producers = waitingProducers
+            waitingProducers.removeAll()
+            for entry in producers {
+                entry.continuation.resume(returning: false)
+            }
+            if queue.isEmpty, let consumer = waitingConsumer {
+                waitingConsumer = nil
+                consumer.resume(returning: nil)
+            }
+        }
+
+        func abort() {
+            guard !isAborted else { return }
+            isAborted = true
+            isFinished = true
+            queue.removeAll()
+            let producers = waitingProducers
+            waitingProducers.removeAll()
+            for entry in producers {
+                entry.continuation.resume(returning: false)
+            }
+            if let consumer = waitingConsumer {
+                waitingConsumer = nil
+                consumer.resume(returning: nil)
+            }
+        }
+    }
+
+    private let storage: Storage
+
+    init(capacity: Int = 4) {
+        self.storage = Storage(capacity: capacity)
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(channel: self)
+    }
+
+    @discardableResult
+    func send(_ element: Element) async -> Bool {
+        if Task.isCancelled { return false }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                Task {
+                    await storage.enqueue(element, id: id, continuation: cont)
+                }
+            }
+        } onCancel: {
+            Task {
+                await storage.cancelProducer(id: id)
+            }
+        }
+    }
+
+    func finish() async {
+        await storage.finish()
+    }
+
+    func abort() async {
+        await storage.abort()
+    }
+}
+
 nonisolated enum AudioBatchTranscriptionError: Error, LocalizedError, Equatable, Sendable {
     case bufferAllocationFailed(String)
     case converterInitializationFailed(String)
@@ -163,29 +343,35 @@ nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
     }
 
     static func runStreamingAnalysis(
-        feed: @escaping @Sendable (AsyncStream<AnalyzerInput>.Continuation) async throws -> Void,
-        analyze: @escaping @Sendable (AsyncStream<AnalyzerInput>) async throws -> Void,
+        maxBufferedChunks: Int = 4,
+        feed: @escaping @Sendable (BoundedAsyncChannel<AnalyzerInput>) async throws -> Void,
+        analyze: @escaping @Sendable (BoundedAsyncChannel<AnalyzerInput>) async throws -> Void,
         finalize: @escaping @Sendable () async throws -> Void,
         cancelAnalyzer: @escaping @Sendable () async -> Void,
         collect: @escaping @Sendable () async throws -> [RawChunkTranscriptSegment]
     ) async throws -> [RawChunkTranscriptSegment] {
-        let (inputStream, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let channel = BoundedAsyncChannel<AnalyzerInput>(capacity: maxBufferedChunks)
         let collector = Task<[RawChunkTranscriptSegment], Error> {
             try await collect()
         }
         let feeder = Task<Void, Error> {
-            defer { inputContinuation.finish() }
-            try await feed(inputContinuation)
+            do {
+                try await feed(channel)
+                await channel.finish()
+            } catch {
+                await channel.abort()
+                throw error
+            }
         }
         let analyzerTask = Task<Void, Error> {
-            try await analyze(inputStream)
+            try await analyze(channel)
         }
 
         let cleanupAndCancel = { @Sendable () async in
             feeder.cancel()
             analyzerTask.cancel()
             collector.cancel()
-            inputContinuation.finish()
+            await channel.abort()
             await cancelAnalyzer()
         }
 
@@ -206,8 +392,10 @@ nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
             feeder.cancel()
             analyzerTask.cancel()
             collector.cancel()
-            inputContinuation.finish()
-            Task { await cancelAnalyzer() }
+            Task {
+                await channel.abort()
+                await cancelAnalyzer()
+            }
         }
     }
 
@@ -247,7 +435,8 @@ nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
         }
 
         return try await Self.runStreamingAnalysis(
-            feed: { continuation in
+            maxBufferedChunks: 4,
+            feed: { channel in
                 let chunkFrames: AVAudioFrameCount = max(1024, AVAudioFrameCount(sourceFormat.sampleRate))
                 while audioFile.framePosition < audioFile.length {
                     try Task.checkCancellation()
@@ -262,11 +451,16 @@ nonisolated struct AppleOnDeviceChunkTranscriber: ChunkAudioTranscriber {
                             "Expected \(framesToRead) frames at position \(audioFile.framePosition) but read 0 frames."
                         )
                     }
+                    let inputBuffer: AVAudioPCMBuffer
                     if let converter, let targetFormat {
-                        let converted = try Self.convertBuffer(buffer, using: converter, targetFormat: targetFormat)
-                        continuation.yield(AnalyzerInput(buffer: converted))
+                        inputBuffer = try Self.convertBuffer(buffer, using: converter, targetFormat: targetFormat)
                     } else {
-                        continuation.yield(AnalyzerInput(buffer: buffer))
+                        inputBuffer = buffer
+                    }
+                    let accepted = await channel.send(AnalyzerInput(buffer: inputBuffer))
+                    if !accepted {
+                        try Task.checkCancellation()
+                        break
                     }
                 }
             },

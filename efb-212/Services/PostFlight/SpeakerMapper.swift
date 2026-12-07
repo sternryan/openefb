@@ -178,12 +178,15 @@ nonisolated struct SpeakerMapper: Sendable {
             return !trimmed.isEmpty && !$0.text.hasPrefix("[INTERRUPTION:")
         }
 
+        var seenBySpeaker: [Int: Set<UUID>] = [:]
         for diar in diarizationSegments {
             let matching = usableTranscripts.filter { ts in
                 ts.audioStartTime < diar.endTime && ts.audioEndTime > diar.startTime
             }
             for ts in matching {
-                speakerTexts[diar.speakerID, default: []].append(ts.text)
+                if seenBySpeaker[diar.speakerID, default: []].insert(ts.id).inserted {
+                    speakerTexts[diar.speakerID, default: []].append(ts.text)
+                }
             }
         }
 
@@ -238,15 +241,19 @@ nonisolated struct SpeakerMapper: Sendable {
         return segments.map { seg in
             var matchedDiarizationRole: SpeakerRole?
             if canUseDiarization {
-                var bestOverlap: Double = 0
-                var bestSpeakerID: Int?
+                var overlapBySpeaker: [Int: Double] = [:]
                 for diar in diarization.segments {
                     let overlap = min(seg.audioEndTime, diar.endTime) - max(seg.audioStartTime, diar.startTime)
                     if overlap > 0 {
-                        if overlap > bestOverlap || (overlap == bestOverlap && (bestSpeakerID == nil || diar.speakerID < bestSpeakerID!)) {
-                            bestOverlap = overlap
-                            bestSpeakerID = diar.speakerID
-                        }
+                        overlapBySpeaker[diar.speakerID, default: 0] += overlap
+                    }
+                }
+                var bestOverlap: Double = 0
+                var bestSpeakerID: Int?
+                for (speakerID, totalOverlap) in overlapBySpeaker {
+                    if totalOverlap > bestOverlap || (totalOverlap == bestOverlap && (bestSpeakerID == nil || speakerID < bestSpeakerID!)) {
+                        bestOverlap = totalOverlap
+                        bestSpeakerID = speakerID
                     }
                 }
                 if let bestSpeakerID, let role = speakerMap[bestSpeakerID] {

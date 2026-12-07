@@ -39,7 +39,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             "\\bheading\\s+\\d{3}\\b",
             "\\bflight\\s+level\\b",
             "\\b\\d{1,2},?\\d{3}'?\\s*(feet|ft)?\\b",
-            "\\b1[12]\\d\\.\\d{1,2}\\b",
+            "\\b1(?:1[89]|2\\d|3[0-6])\\.\\d{1,3}\\b",
             "\\b(wilco|roger|unable|affirm|negative|say again)\\b",
         ]
         return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
@@ -80,7 +80,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             (.runway, "\\brunway\\s+(\\d{1,2}[LCR]?)\\b"),
             (.heading, "\\bheading\\s+(\\d{3})\\b"),
             (.squawk, "\\bsquawk\\s+(\\d{4})\\b"),
-            (.frequency, "\\b(1[12]\\d\\.\\d{1,2})\\b"),
+            (.frequency, "\\b(1(?:1[89]|2\\d|3[0-6])\\.\\d{1,3})\\b"),
             (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight level \\d{3})\\b"),
         ]
         return defs.compactMap { kind, pat in
@@ -217,7 +217,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         case .squawk:
             pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z])"
         case .frequency:
-            pattern = "(?<![0-9a-z.])\(escaped)(?![0-9a-z.])"
+            pattern = "(?<![0-9a-z.])\(escaped)(?![0-9a-z]|\\.\\d)"
         case .altitude:
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))

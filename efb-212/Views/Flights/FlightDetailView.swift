@@ -257,7 +257,7 @@ struct FlightDetailView: View {
 
     private func loadSavedRadioScore() {
         guard let db = appState.getOrCreateRecordingDatabase() else { return }
-        radioScore = try? db.radioScore(forFlight: flightRecord.id)
+        radioScore = try? db.radioScores(forFlight: flightRecord.id).first
     }
 
     private func runOnDevicePostFlightAnalysis() async {

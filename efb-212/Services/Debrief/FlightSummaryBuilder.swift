@@ -42,7 +42,7 @@ struct FlightSummaryBuilder {
         let phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
         let trackPoints = try recordingDB.trackPoints(forFlight: flightID)
         let transcripts = try recordingDB.transcriptSegments(forFlight: flightID)
-        let radioScore = try? recordingDB.radioScore(forFlight: flightID)
+        let radioScore = try? recordingDB.radioScores(forFlight: flightID).first
 
         return buildPrompt(
             trackPoints: trackPoints,

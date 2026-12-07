@@ -48,29 +48,52 @@ nonisolated struct PostFlightPipelineResult: Sendable {
 nonisolated enum PostFlightPipeline {
 
     /// Locate a sealed Capture Bundle v1 directory matching `flightID` under `bundlesDirectory`,
-    /// distinguishing missing bundles from tampered/corrupt bundles whose checksum verification failed.
+    /// distinguishing missing bundles from unreadable directories or tampered/unreadable bundles.
     static func locateSealedBundle(
         forFlightID flightID: UUID,
         bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory()
     ) -> SealedBundleLookupResult {
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(
-            at: bundlesDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: bundlesDirectory.path, isDirectory: &isDirectory) else {
             return .notFound
         }
+        guard isDirectory.boolValue else {
+            return .verificationFailed(
+                bundleURL: bundlesDirectory,
+                reason: "Bundles directory path is not a directory."
+            )
+        }
 
+        let dirs: [URL]
+        do {
+            dirs = try fm.contentsOfDirectory(
+                at: bundlesDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            return .verificationFailed(
+                bundleURL: bundlesDirectory,
+                reason: "Failed to read bundles directory: \(error.localizedDescription)"
+            )
+        }
+
+        let decoder = JSONDecoder()
         let sortedDirs = dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }
         for dir in sortedDirs {
             let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
-            guard let candidate = try? FlightBundleReader.read(bundleURL: dir, verifyChecksums: false),
-                  candidate.manifest.sealed,
-                  candidate.manifest.flightID == flightID else {
+
+            let manifestURL = dir.appendingPathComponent("manifest.json")
+            guard fm.fileExists(atPath: manifestURL.path),
+                  let manifestData = try? Data(contentsOf: manifestURL),
+                  let manifest = try? decoder.decode(BundleManifestV1.self, from: manifestData),
+                  manifest.sealed,
+                  manifest.flightID == flightID else {
                 continue
             }
+
             do {
                 let verified = try FlightBundleReader.read(bundleURL: dir, verifyChecksums: true)
                 return .found(verified)
@@ -102,7 +125,6 @@ nonisolated enum PostFlightPipeline {
             return try await run(
                 bundle: bundle,
                 recordingDB: recordingDB,
-                audioURLForDiarization: fallbackAudioURL,
                 ownAircraftTail: ownAircraftTail,
                 pipelineID: pipelineID,
                 locale: locale,
@@ -134,12 +156,11 @@ nonisolated enum PostFlightPipeline {
         }
     }
 
-    /// Run complete offline post-flight analysis over a Capture Bundle v1.
+    /// Run complete offline post-flight analysis over a verified Capture Bundle v1.
     @discardableResult
     static func run(
         bundle: LoadedFlightBundle,
         recordingDB: RecordingDatabase,
-        audioURLForDiarization: URL? = nil,
         ownAircraftTail: String? = nil,
         pipelineID: String = "on_device",
         locale: Locale = Locale(identifier: "en-US"),
@@ -168,9 +189,7 @@ nonisolated enum PostFlightPipeline {
         defer { try? fm.removeItem(at: tempDir) }
 
         let workingAudioURL: URL
-        if let suppliedAudio = audioURLForDiarization, fm.fileExists(atPath: suppliedAudio.path) {
-            workingAudioURL = suppliedAudio
-        } else if bundle.chunks.count == 1, let onlyChunk = bundle.chunks.first {
+        if bundle.chunks.count == 1, let onlyChunk = bundle.chunks.first {
             workingAudioURL = onlyChunk.fileURL
         } else {
             let stitchedTemp = tempDir.appendingPathComponent("stitched.wav")
@@ -251,6 +270,7 @@ nonisolated enum PostFlightPipeline {
         noisePreprocessor: NoisePreprocessor?,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> PostFlightPipelineResult {
+        try Task.checkCancellation()
         let preprocessor = noisePreprocessor ?? NoisePreprocessor()
         await preprocessor.prepare()
         let usedNoisePassthrough = await preprocessor.isPassthroughMode
@@ -265,14 +285,17 @@ nonisolated enum PostFlightPipeline {
         do {
             try Task.checkCancellation()
             try await provider.prepare()
+            try Task.checkCancellation()
             diarizationResult = try await provider.diarize(
                 audioURL: denoisedURL,
                 maxSpeakers: 4,
                 progressHandler: { frac in onProgress?(0.70 + 0.20 * frac) }
             )
+            try Task.checkCancellation()
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             fallbackReason = error.localizedDescription
             diarizationResult = DiarizationResult(
                 segments: [],
@@ -300,6 +323,7 @@ nonisolated enum PostFlightPipeline {
             diarizationProvider: diarizationResult.providerName
         )
 
+        try Task.checkCancellation()
         try recordingDB.savePostFlightAnalysis(
             flightID: flightID,
             segments: labeledSegments,
