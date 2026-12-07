@@ -398,6 +398,40 @@ final class RecordingDatabase: @unchecked Sendable {
         }
     }
 
+    /// Atomically replace speaker-labeled transcript segments and save the matching radio score
+    /// in a single SQLite write transaction so failed/cancelled runs cannot leave mismatched state.
+    nonisolated func savePostFlightAnalysis(
+        flightID: UUID,
+        segments: [TranscriptSegmentRecord],
+        radioScore: RadioScoreRecord
+    ) throws {
+        for seg in segments where seg.flightID != flightID {
+            throw RecordingDatabaseError.flightIDMismatch(
+                expected: flightID,
+                actual: seg.flightID,
+                table: "transcript_segments"
+            )
+        }
+        guard radioScore.flightID == flightID else {
+            throw RecordingDatabaseError.flightIDMismatch(
+                expected: flightID,
+                actual: radioScore.flightID,
+                table: "radio_scores"
+            )
+        }
+        try dbPool.write { db in
+            try db.execute(sql: "DELETE FROM transcript_segments WHERE flightID = ?", arguments: [flightID])
+            for seg in segments {
+                try seg.insert(db)
+            }
+            try db.execute(
+                sql: "DELETE FROM radio_scores WHERE flightID = ? AND pipelineID = ?",
+                arguments: [radioScore.flightID, radioScore.pipelineID]
+            )
+            try radioScore.insert(db)
+        }
+    }
+
     nonisolated func radioScore(forFlight flightID: UUID, pipelineID: String = "on_device") throws -> RadioScoreRecord? {
         try dbPool.read { db in
             try RadioScoreRecord

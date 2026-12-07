@@ -236,7 +236,7 @@ nonisolated struct SpeakerMapper: Sendable {
             : [:]
 
         return segments.map { seg in
-            var assignedRole: SpeakerRole = .unknown
+            var matchedDiarizationRole: SpeakerRole?
             if canUseDiarization {
                 var bestOverlap: Double = 0
                 var bestSpeakerID: Int?
@@ -249,12 +249,17 @@ nonisolated struct SpeakerMapper: Sendable {
                         }
                     }
                 }
-                if let bestSpeakerID, let role = speakerMap[bestSpeakerID], role != .unknown {
-                    assignedRole = role
+                if let bestSpeakerID, let role = speakerMap[bestSpeakerID] {
+                    matchedDiarizationRole = role
                 }
             }
-            if assignedRole == .unknown && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let assignedRole: SpeakerRole
+            if let matchedDiarizationRole {
+                assignedRole = matchedDiarizationRole
+            } else if !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 assignedRole = detector.detectSpeaker(text: seg.text)
+            } else {
+                assignedRole = .unknown
             }
             return TranscriptSegmentRecord(
                 id: seg.id,

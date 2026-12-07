@@ -277,33 +277,17 @@ struct FlightDetailView: View {
         defer { isRunningAnalysis = false }
 
         do {
-            let result: PostFlightPipelineResult
-            if let bundle = PostFlightPipeline.locateSealedBundle(forFlightID: flightRecord.id) {
-                let trustedAudio = ReplayViewModel.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL)
-                result = try await PostFlightPipeline.run(
-                    bundle: bundle,
-                    recordingDB: db,
-                    audioURLForDiarization: trustedAudio,
-                    ownAircraftTail: flightRecord.aircraftProfileID,
-                    onProgress: { frac in
-                        Task { @MainActor in analysisProgress = frac }
-                    }
-                )
-            } else if let trustedAudio = ReplayViewModel.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL) {
-                result = try await PostFlightPipeline.runOnAudioFile(
-                    flightID: flightRecord.id,
-                    audioURL: trustedAudio,
-                    startedAt: flightRecord.startDate,
-                    ownAircraftTail: flightRecord.aircraftProfileID,
-                    recordingDB: db,
-                    onProgress: { frac in
-                        Task { @MainActor in analysisProgress = frac }
-                    }
-                )
-            } else {
-                analysisError = "No verified sealed flight bundle or local audio file is available."
-                return
-            }
+            let trustedAudio = ReplayViewModel.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL)
+            let result = try await PostFlightPipeline.runForFlight(
+                flightID: flightRecord.id,
+                startedAt: flightRecord.startDate,
+                fallbackAudioURL: trustedAudio,
+                ownAircraftTail: flightRecord.aircraftProfileID,
+                recordingDB: db,
+                onProgress: { frac in
+                    Task { @MainActor in analysisProgress = frac }
+                }
+            )
 
             flightRecord.transcriptSegmentCount = result.segments.count
             try? modelContext.save()

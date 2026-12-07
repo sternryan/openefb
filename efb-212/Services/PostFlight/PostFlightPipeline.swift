@@ -7,11 +7,32 @@
 //    1. Batch transcription (TranscriptionService + AviationVocabularyProcessor)
 //    2. Noise preprocessing (DeepFilterNet3 CoreML hook or passthrough fallback)
 //    3. Speaker diarization (CoreML DiarizationProvider or text fallback)
-//    4. Speaker role mapping (SpeakerMapper) -> persisted to GRDB transcript_segments
-//    5. Radio technique scoring (RadioScoreCalculator) -> persisted to GRDB radio_scores
+//    4. Speaker role mapping (SpeakerMapper)
+//    5. Radio technique scoring (RadioScoreCalculator)
+//    6. Single-transaction persistence to GRDB (transcript_segments + radio_scores)
 //
 
 import Foundation
+
+nonisolated enum SealedBundleLookupResult: Sendable {
+    case found(LoadedFlightBundle)
+    case verificationFailed(bundleURL: URL, reason: String)
+    case notFound
+}
+
+nonisolated enum PostFlightPipelineError: Error, LocalizedError, Equatable, Sendable {
+    case bundleVerificationFailed(String)
+    case noAudioSourceAvailable
+
+    var errorDescription: String? {
+        switch self {
+        case .bundleVerificationFailed(let reason):
+            return "Sealed flight bundle failed integrity verification: \(reason)"
+        case .noAudioSourceAvailable:
+            return "No verified sealed flight bundle or local audio file is available."
+        }
+    }
+}
 
 nonisolated struct PostFlightPipelineResult: Sendable {
     let flightID: UUID
@@ -26,21 +47,23 @@ nonisolated struct PostFlightPipelineResult: Sendable {
 
 nonisolated enum PostFlightPipeline {
 
-    /// Locate a sealed Capture Bundle v1 directory matching `flightID` under `bundlesDirectory`.
+    /// Locate a sealed Capture Bundle v1 directory matching `flightID` under `bundlesDirectory`,
+    /// distinguishing missing bundles from tampered/corrupt bundles whose checksum verification failed.
     static func locateSealedBundle(
         forFlightID flightID: UUID,
         bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory()
-    ) -> LoadedFlightBundle? {
+    ) -> SealedBundleLookupResult {
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
             at: bundlesDirectory,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return nil
+            return .notFound
         }
 
-        for dir in dirs {
+        let sortedDirs = dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for dir in sortedDirs {
             let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
             guard let candidate = try? FlightBundleReader.read(bundleURL: dir, verifyChecksums: false),
@@ -48,13 +71,67 @@ nonisolated enum PostFlightPipeline {
                   candidate.manifest.flightID == flightID else {
                 continue
             }
-            if let verified = try? FlightBundleReader.read(bundleURL: dir, verifyChecksums: true),
-               verified.manifest.sealed,
-               verified.manifest.flightID == flightID {
-                return verified
+            do {
+                let verified = try FlightBundleReader.read(bundleURL: dir, verifyChecksums: true)
+                return .found(verified)
+            } catch {
+                return .verificationFailed(bundleURL: dir, reason: error.localizedDescription)
             }
         }
-        return nil
+        return .notFound
+    }
+
+    /// Resolve the flight's sealed bundle (blocking on verification failure) or run on the trusted local audio file.
+    @discardableResult
+    static func runForFlight(
+        flightID: UUID,
+        startedAt: Date,
+        fallbackAudioURL: URL?,
+        ownAircraftTail: String? = nil,
+        pipelineID: String = "on_device",
+        locale: Locale = Locale(identifier: "en-US"),
+        recordingDB: RecordingDatabase,
+        bundlesDirectory: URL = FlightBundleReader.defaultBundlesDirectory(),
+        chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
+        diarizer: (any DiarizationProvider)? = nil,
+        noisePreprocessor: NoisePreprocessor? = nil,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> PostFlightPipelineResult {
+        switch locateSealedBundle(forFlightID: flightID, bundlesDirectory: bundlesDirectory) {
+        case .found(let bundle):
+            return try await run(
+                bundle: bundle,
+                recordingDB: recordingDB,
+                audioURLForDiarization: fallbackAudioURL,
+                ownAircraftTail: ownAircraftTail,
+                pipelineID: pipelineID,
+                locale: locale,
+                chunkTranscriber: chunkTranscriber,
+                diarizer: diarizer,
+                noisePreprocessor: noisePreprocessor,
+                onProgress: onProgress
+            )
+        case .verificationFailed(_, let reason):
+            throw PostFlightPipelineError.bundleVerificationFailed(reason)
+        case .notFound:
+            guard let audioURL = fallbackAudioURL,
+                  FileManager.default.fileExists(atPath: audioURL.path) else {
+                throw PostFlightPipelineError.noAudioSourceAvailable
+            }
+            return try await runOnAudioFile(
+                flightID: flightID,
+                audioURL: audioURL,
+                startedAt: startedAt,
+                ownAircraftTail: ownAircraftTail,
+                pipelineID: pipelineID,
+                locale: locale,
+                recordingDB: recordingDB,
+                chunkTranscriber: chunkTranscriber,
+                diarizer: diarizer,
+                noisePreprocessor: noisePreprocessor,
+                onProgress: onProgress
+            )
+        }
     }
 
     /// Run complete offline post-flight analysis over a Capture Bundle v1.
@@ -81,6 +158,7 @@ nonisolated enum PostFlightPipeline {
             phaseMarkers: phaseMarkers,
             locale: locale,
             chunkTranscriber: chunkTranscriber,
+            persist: false,
             onProgress: { frac in onProgress?(0.55 * frac) }
         )
 
@@ -137,7 +215,8 @@ nonisolated enum PostFlightPipeline {
             startedAt: startedAt,
             phaseMarkers: phaseMarkers,
             locale: locale,
-            chunkTranscriber: chunkTranscriber
+            chunkTranscriber: chunkTranscriber,
+            persist: false
         )
         onProgress?(0.55)
 
@@ -205,7 +284,6 @@ nonisolated enum PostFlightPipeline {
 
         let mapper = SpeakerMapper()
         let labeledSegments = mapper.applySpeakerMapping(segments: rawSegments, diarization: diarizationResult)
-        try recordingDB.replaceTranscriptSegments(forFlight: flightID, segments: labeledSegments)
 
         let summary = RadioScoreCalculator().score(segments: labeledSegments, ownAircraftTail: ownAircraftTail)
         let scoreRecord = RadioScoreRecord(
@@ -221,7 +299,12 @@ nonisolated enum PostFlightPipeline {
             atcSegmentCount: summary.atcSegmentCount,
             diarizationProvider: diarizationResult.providerName
         )
-        try recordingDB.saveRadioScore(scoreRecord)
+
+        try recordingDB.savePostFlightAnalysis(
+            flightID: flightID,
+            segments: labeledSegments,
+            radioScore: scoreRecord
+        )
         onProgress?(1.0)
 
         return PostFlightPipelineResult(

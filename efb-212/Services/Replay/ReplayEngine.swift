@@ -94,8 +94,10 @@ final class ReplayEngine {
         transcriptSegments = try recordingDB.transcriptSegments(forFlight: flightID)
         phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
 
-        // Set recording start time from first track point or first transcript segment
-        recordingStartTime = trackPoints.first?.timestamp ?? transcriptSegments.first?.timestamp ?? Date()
+        // Set recording start time from first track point, or back-calculate from first segment offset
+        recordingStartTime = trackPoints.first?.timestamp
+            ?? transcriptSegments.first.map { $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime)) }
+            ?? Date()
 
         // Compute total duration from first/last track point timestamps (fallback to audio duration below)
         if let first = trackPoints.first, let last = trackPoints.last {
@@ -103,9 +105,6 @@ final class ReplayEngine {
         } else {
             totalDuration = 0
         }
-
-        // Compute phase marker fractions along timeline
-        computePhaseMarkerFractions()
 
         // Set up AVAudioPlayer if audio URL is provided
         if let audioURL = audioURL, FileManager.default.fileExists(atPath: audioURL.path) {
@@ -120,6 +119,9 @@ final class ReplayEngine {
         if totalDuration <= 0, let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
             totalDuration = maxEnd
         }
+
+        // Compute phase marker fractions after totalDuration is resolved (including audio-only flights)
+        computePhaseMarkerFractions()
 
         // Reset position and update derived state
         currentPosition = 0

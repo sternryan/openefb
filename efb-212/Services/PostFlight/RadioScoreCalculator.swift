@@ -62,19 +62,44 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
     }()
 
-    private static let clearanceTokenRegexes: [(label: String, regex: NSRegularExpression)] = {
-        let defs: [(String, String)] = [
-            ("runway", "\\brunway\\s+(\\d{1,2}[LCR]?)\\b"),
-            ("heading", "\\bheading\\s+(\\d{3})\\b"),
-            ("squawk", "\\bsquawk\\s+(\\d{4})\\b"),
-            ("freq", "\\b(1[12]\\d\\.\\d{1,2})\\b"),
-            ("altitude", "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight level \\d{3})\\b"),
+    private struct ClearanceToken: Equatable {
+        enum Kind: Equatable {
+            case runway
+            case heading
+            case squawk
+            case frequency
+            case altitude
+        }
+
+        let kind: Kind
+        let value: String
+    }
+
+    private static let clearanceTokenRegexes: [(kind: ClearanceToken.Kind, regex: NSRegularExpression)] = {
+        let defs: [(ClearanceToken.Kind, String)] = [
+            (.runway, "\\brunway\\s+(\\d{1,2}[LCR]?)\\b"),
+            (.heading, "\\bheading\\s+(\\d{3})\\b"),
+            (.squawk, "\\bsquawk\\s+(\\d{4})\\b"),
+            (.frequency, "\\b(1[12]\\d\\.\\d{1,2})\\b"),
+            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+(\\d{1,2},?\\d{3}|flight level \\d{3})\\b"),
         ]
-        return defs.compactMap { label, pat in
+        return defs.compactMap { kind, pat in
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
-            return (label, regex)
+            return (kind, regex)
         }
     }()
+
+    private static func normalizeForClearanceMatch(_ text: String) -> String {
+        let noDigitCommas = text.lowercased().replacingOccurrences(
+            of: "(\\d),(\\d)",
+            with: "$1$2",
+            options: .regularExpression
+        )
+        return noDigitCommas
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
 
     static func fillerCount(in words: [String]) -> Int {
         let punct = CharacterSet.punctuationCharacters.union(.symbols)
@@ -164,21 +189,49 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return scores.reduce(0.0, +) / Double(scores.count)
     }
 
-    private static func extractClearanceTokens(from text: String) -> [String] {
+    private static func extractClearanceTokens(from text: String) -> [ClearanceToken] {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        var tokens: [String] = []
-        for (label, regex) in clearanceTokenRegexes {
+        var tokens: [ClearanceToken] = []
+        for (kind, regex) in clearanceTokenRegexes {
             let matches = regex.matches(in: text, options: [], range: range)
             for match in matches where match.numberOfRanges >= 2 {
                 if let swiftRange = Range(match.range(at: 1), in: text) {
-                    let normalized = text[swiftRange]
-                        .lowercased()
-                        .replacingOccurrences(of: ",", with: "")
-                    tokens.append("\(label):\(normalized)")
+                    let normalized = normalizeForClearanceMatch(String(text[swiftRange]))
+                    if !normalized.isEmpty {
+                        tokens.append(ClearanceToken(kind: kind, value: normalized))
+                    }
                 }
             }
         }
         return tokens
+    }
+
+    private static func matchesReadback(_ token: ClearanceToken, in normalizedReply: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: token.value)
+        let pattern: String
+        switch token.kind {
+        case .runway:
+            pattern = "\\b(?:runway|rwy|hold\\s+short(?:\\s+of)?(?:\\s+runway)?|cleared\\s+(?:for\\s+takeoff|to\\s+land)(?:\\s+runway)?)\\s+\(escaped)(?![0-9a-z])"
+        case .heading:
+            pattern = "\\b(?:heading|hdg|fly|turn\\s+(?:left|right)(?:\\s+heading)?)\\s+\(escaped)(?![0-9a-z])"
+        case .squawk:
+            pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z])"
+        case .frequency:
+            pattern = "(?<![0-9a-z.])\(escaped)(?![0-9a-z.])"
+        case .altitude:
+            if token.value.hasPrefix("flight level ") {
+                let digits = String(token.value.dropFirst("flight level ".count))
+                let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
+                pattern = "\\b(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z])"
+            } else {
+                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:and\\s+maintain\\s+)?\(escaped)(?![0-9a-z])|(?<![0-9a-z])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<![0-9a-z])\(escaped)(?![0-9a-z]))"
+            }
+        }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return false
+        }
+        let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
+        return regex.firstMatch(in: normalizedReply, options: [], range: range) != nil
     }
 
     func calculateReadbackAccuracy(segments: [TranscriptSegmentRecord]) -> Double? {
@@ -208,11 +261,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
             }
 
             guard let pilotSeg = matchedPilot else { continue }
-            let normalizedReply = pilotSeg.text.lowercased().replacingOccurrences(of: ",", with: "")
-            let hitCount = expectedTokens.filter { token in
-                let rawValue = token.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
-                return !rawValue.isEmpty && normalizedReply.contains(rawValue)
-            }.count
+            let normalizedReply = Self.normalizeForClearanceMatch(pilotSeg.text)
+            let hitCount = expectedTokens.filter { Self.matchesReadback($0, in: normalizedReply) }.count
             pairScores.append((Double(hitCount) / Double(expectedTokens.count)) * 100.0)
         }
 

@@ -7,6 +7,7 @@
 //
 
 import AVFoundation
+import CoreML
 import Foundation
 
 nonisolated enum SpeakerRole: String, Codable, Sendable, CaseIterable, Equatable {
@@ -71,6 +72,8 @@ nonisolated struct DiarizationResult: Codable, Sendable, Equatable {
 nonisolated enum DiarizationError: Error, LocalizedError, Equatable, Sendable {
     case notPrepared
     case modelNotFound(String)
+    case modelLoadFailed(String)
+    case inferenceUnavailable(String)
     case audioFormatError(String)
     case processingFailed(String)
 
@@ -80,6 +83,10 @@ nonisolated enum DiarizationError: Error, LocalizedError, Equatable, Sendable {
             return "Diarization provider has not been prepared before diarize()."
         case .modelNotFound(let model):
             return "Diarization model not found: \(model)"
+        case .modelLoadFailed(let detail):
+            return "Diarization model failed to load: \(detail)"
+        case .inferenceUnavailable(let detail):
+            return "Diarization inference unavailable: \(detail)"
         case .audioFormatError(let detail):
             return "Audio format error: \(detail)"
         case .processingFailed(let detail):
@@ -109,7 +116,6 @@ nonisolated final class BundledDiarizationProvider: DiarizationProvider, @unchec
     private let requireModelWeights: Bool
     private let stateLock = NSLock()
     private var prepared = false
-    private var hasModelWeights = false
 
     private static let candidateModelNames = ["Sortformer", "SpeakerDiarizer"]
 
@@ -136,20 +142,36 @@ nonisolated final class BundledDiarizationProvider: DiarizationProvider, @unchec
         return nil
     }
 
+    /// Neural CoreML diarization inference is not enabled in this build; reports false honestly
+    /// even when a model artifact exists on disk.
     var isAvailable: Bool {
         get async {
-            resolveModelURL() != nil
+            false
         }
     }
 
     func prepare() async throws {
-        let found = resolveModelURL() != nil
-        if !found && requireModelWeights {
+        if let candidateURL = resolveModelURL() {
+            do {
+                let config = MLModelConfiguration()
+                config.computeUnits = .cpuAndNeuralEngine
+                _ = try MLModel(contentsOf: candidateURL, configuration: config)
+            } catch {
+                if requireModelWeights {
+                    throw DiarizationError.modelLoadFailed(error.localizedDescription)
+                }
+            }
+            if requireModelWeights {
+                throw DiarizationError.inferenceUnavailable(
+                    "On-device CoreML diarization inference is not implemented in this build."
+                )
+            }
+        } else if requireModelWeights {
             throw DiarizationError.modelNotFound("Sortformer.mlmodelc")
         }
+
         stateLock.withLock {
             prepared = true
-            hasModelWeights = found
         }
     }
 
@@ -158,7 +180,7 @@ nonisolated final class BundledDiarizationProvider: DiarizationProvider, @unchec
         maxSpeakers: Int,
         progressHandler: @Sendable (Double) -> Void
     ) async throws -> DiarizationResult {
-        let (isPrepared, weightsReady) = stateLock.withLock { (prepared, hasModelWeights) }
+        let isPrepared = stateLock.withLock { prepared }
         guard isPrepared else {
             throw DiarizationError.notPrepared
         }
@@ -180,11 +202,10 @@ nonisolated final class BundledDiarizationProvider: DiarizationProvider, @unchec
 
         progressHandler(1.0)
         let elapsed = Date().timeIntervalSince(start)
-        let providerLabel = weightsReady ? name : "Fallback (No Model Weights)"
         return DiarizationResult(
             segments: [],
             processingDuration: elapsed,
-            providerName: providerLabel,
+            providerName: "Fallback (Text Attribution)",
             usedFallback: true
         )
     }
