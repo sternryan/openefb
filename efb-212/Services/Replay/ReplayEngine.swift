@@ -71,12 +71,26 @@ final class ReplayEngine {
     /// Number of loaded phase markers (for test verification)
     var phaseMarkerCount: Int { phaseMarkers.count }
 
+    /// Active private staged audio file attached to the player, if any.
+    var activeAudioURL: URL? { audioPlayer?.url }
+
+    private final class StagedAudioLifetime: @unchecked Sendable {
+        let staged: StagedAudioFile
+        init(_ staged: StagedAudioFile) {
+            self.staged = staged
+        }
+        deinit {
+            staged.cleanup()
+        }
+    }
+
     // MARK: - Loaded Data (readable by replay UI, written only during loadFlight)
 
     private(set) var trackPoints: [TrackPointRecord] = []
     private(set) var transcriptSegments: [TranscriptSegmentRecord] = []
     private var phaseMarkers: [PhaseMarkerRecord] = []
     private var audioPlayer: AVAudioPlayer?
+    private var stagedAudioLifetime: StagedAudioLifetime?
     private var playbackTimer: Timer?
     private var recordingStartTime: Date = Date()
     private var tickCount: Int = 0
@@ -87,45 +101,74 @@ final class ReplayEngine {
 
     // MARK: - Public Methods
 
-    /// Load flight data from RecordingDatabase. Optionally attach audio for synchronized playback.
-    func loadFlight(flightID: UUID, recordingDB: RecordingDatabase, audioURL: URL?) throws {
-        // Fetch data from GRDB
-        trackPoints = try recordingDB.trackPoints(forFlight: flightID)
-        transcriptSegments = try recordingDB.transcriptSegments(forFlight: flightID)
-        phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
-
-        // Set recording start time from first track point, or back-calculate from first segment offset
-        recordingStartTime = trackPoints.first?.timestamp
-            ?? transcriptSegments.first.map { $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime)) }
-            ?? Date()
-
-        // Compute total duration from first/last track point timestamps (fallback to audio duration below)
-        if let first = trackPoints.first, let last = trackPoints.last {
-            totalDuration = last.timestamp.timeIntervalSince(first.timestamp)
+    /// Load flight data from RecordingDatabase and optionally stage audio inside `trustedAudioRoot`
+    /// into a private snapshot owned for the replay player's lifetime.
+    func loadFlight(
+        flightID: UUID,
+        recordingDB: RecordingDatabase,
+        audioURL: URL?,
+        trustedAudioRoot: URL = FlightBundleImporter.defaultRecordingsDirectory()
+    ) throws {
+        let staged: StagedAudioFile?
+        if let audioURL {
+            staged = try FlightBundleReader.stageRegularFile(
+                from: audioURL,
+                trustedRoot: trustedAudioRoot,
+                fileNamePrefix: "replay-audio"
+            )
         } else {
-            totalDuration = 0
+            staged = nil
         }
+        try loadFlight(flightID: flightID, recordingDB: recordingDB, stagedAudio: staged)
+    }
 
-        // Set up AVAudioPlayer if audio URL is provided
-        if let audioURL = audioURL, FileManager.default.fileExists(atPath: audioURL.path) {
-            let player = try AVAudioPlayer(contentsOf: audioURL)
-            player.enableRate = true
-            player.prepareToPlay()
-            audioPlayer = player
-            if totalDuration <= 0, player.duration > 0 {
-                totalDuration = player.duration
+    /// Load flight data from RecordingDatabase using an already-staged private audio snapshot
+    /// (`StagedAudioFile`), owning and cleaning up its temporary directory when replay ends.
+    func loadFlight(flightID: UUID, recordingDB: RecordingDatabase, stagedAudio: StagedAudioFile?) throws {
+        cleanup()
+        do {
+            // Fetch data from GRDB
+            trackPoints = try recordingDB.trackPoints(forFlight: flightID)
+            transcriptSegments = try recordingDB.transcriptSegments(forFlight: flightID)
+            phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
+
+            // Set recording start time from first track point, or back-calculate from first segment offset
+            recordingStartTime = trackPoints.first?.timestamp
+                ?? transcriptSegments.first.map { $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime)) }
+                ?? Date()
+
+            // Compute total duration from first/last track point timestamps (fallback to audio duration below)
+            if let first = trackPoints.first, let last = trackPoints.last {
+                totalDuration = last.timestamp.timeIntervalSince(first.timestamp)
+            } else {
+                totalDuration = 0
             }
-        }
-        if totalDuration <= 0, let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
-            totalDuration = maxEnd
-        }
 
-        // Compute phase marker fractions after totalDuration is resolved (including audio-only flights)
-        computePhaseMarkerFractions()
+            // Set up AVAudioPlayer from private staged regular file copy
+            if let stagedAudio {
+                let player = try AVAudioPlayer(contentsOf: stagedAudio.fileURL)
+                player.enableRate = true
+                player.prepareToPlay()
+                audioPlayer = player
+                stagedAudioLifetime = StagedAudioLifetime(stagedAudio)
+                if totalDuration <= 0, player.duration > 0 {
+                    totalDuration = player.duration
+                }
+            }
+            if totalDuration <= 0, let maxEnd = transcriptSegments.map(\.audioEndTime).max(), maxEnd > 0 {
+                totalDuration = maxEnd
+            }
 
-        // Reset position and update derived state
-        currentPosition = 0
-        updateDerivedState()
+            // Compute phase marker fractions after totalDuration is resolved (including audio-only flights)
+            computePhaseMarkerFractions()
+
+            // Reset position and update derived state
+            currentPosition = 0
+            updateDerivedState()
+        } catch {
+            stagedAudio?.cleanup()
+            throw error
+        }
     }
 
     /// Start playback at current position and speed.
@@ -243,12 +286,13 @@ final class ReplayEngine {
         updateDerivedState()
     }
 
-    /// Invalidate timer, stop audio, release resources.
+    /// Invalidate timer, stop audio, release staged copy and resources.
     func cleanup() {
         playbackTimer?.invalidate()
         playbackTimer = nil
         audioPlayer?.stop()
         audioPlayer = nil
+        stagedAudioLifetime = nil
         isPlaying = false
     }
 

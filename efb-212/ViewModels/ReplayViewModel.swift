@@ -42,13 +42,11 @@ final class ReplayViewModel {
 
     // MARK: - Methods
 
-    /// Resolve stored audio path and require the canonical target to be a regular file inside
-    /// the app-owned recordings root, rejecting symlink escapes and external paths.
-    nonisolated static func resolveTrustedAudioURL(
+    private nonisolated static func resolveCandidateAudioURL(
         storedPath: String?,
-        recordingsRoot: URL? = nil,
-        appSupportRoot: URL? = nil
-    ) -> URL? {
+        recordingsRoot: URL?,
+        appSupportRoot: URL?
+    ) -> (candidateURL: URL, rawRecordingsRoot: URL)? {
         guard let storedPath, !storedPath.isEmpty else { return nil }
         let fm = FileManager.default
         let resolvedAppSupport = appSupportRoot ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -65,19 +63,54 @@ final class ReplayViewModel {
         } else {
             return nil
         }
+        return (candidateURL, rawRecordingsRoot)
+    }
 
-        guard let opened = try? FlightBundleReader.openTrustedRegularFileFD(
-            from: candidateURL,
-            trustedRoot: rawRecordingsRoot
-        ) else {
+    /// Resolve stored audio path and require the target to be a regular non-symlink file inside
+    /// the app-owned recordings root, rejecting symlink escapes and intra-root aliases.
+    nonisolated static func resolveTrustedAudioURL(
+        storedPath: String?,
+        recordingsRoot: URL? = nil,
+        appSupportRoot: URL? = nil
+    ) -> URL? {
+        guard let resolved = resolveCandidateAudioURL(
+            storedPath: storedPath,
+            recordingsRoot: recordingsRoot,
+            appSupportRoot: appSupportRoot
+        ),
+              let opened = try? FlightBundleReader.openTrustedRegularFileFD(
+                  from: resolved.candidateURL,
+                  trustedRoot: resolved.rawRecordingsRoot
+              ) else {
             return nil
         }
         Darwin.close(opened.fd)
         return opened.canonicalURL
     }
 
+    /// Validate stored audio path within `recordingsRoot` without following symlinks and stage a
+    /// private regular-file copy for `ReplayEngine` so playback cannot suffer TOCTOU file swaps.
+    nonisolated static func stageTrustedAudio(
+        storedPath: String?,
+        recordingsRoot: URL? = nil,
+        appSupportRoot: URL? = nil
+    ) -> StagedAudioFile? {
+        guard let resolved = resolveCandidateAudioURL(
+            storedPath: storedPath,
+            recordingsRoot: recordingsRoot,
+            appSupportRoot: appSupportRoot
+        ) else {
+            return nil
+        }
+        return try? FlightBundleReader.stageRegularFile(
+            from: resolved.candidateURL,
+            trustedRoot: resolved.rawRecordingsRoot,
+            fileNamePrefix: "replay-audio"
+        )
+    }
+
     /// Load flight data from RecordingDatabase and optional audio file.
-    /// Resolves audioFileURL relative or legacy paths strictly within Application Support/efb-212/recordings/.
+    /// Stages audioFileURL strictly within Application Support/efb-212/recordings/ before opening playback.
     func loadFlight(flightRecord: SchemaV1.FlightRecord, appState: AppState) {
         isLoading = true
         loadError = nil
@@ -94,13 +127,13 @@ final class ReplayViewModel {
             return
         }
 
-        let audioURL = Self.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL)
+        let stagedAudio = Self.stageTrustedAudio(storedPath: flightRecord.audioFileURL)
 
         do {
             try replayEngine.loadFlight(
                 flightID: flightRecord.id,
                 recordingDB: recordingDB,
-                audioURL: audioURL
+                stagedAudio: stagedAudio
             )
             isLoading = false
         } catch {

@@ -899,6 +899,62 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, will not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
         ]) == 100.0)
 
+        // Clause-scoped heading correction must NOT let a later runway instruction retract an earlier unrelated runway instruction
+        let partialMixedScore = calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 27, fly heading 260, correction, 270, hold short of runway 36", confidence: 0.95, audioStartTime: 0, audioEndTime: 4, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, holding short of runway 36", confidence: 0.95, audioStartTime: 5, audioEndTime: 8, flightPhase: "taxi", speaker: "pilot"),
+        ])
+        #expect(abs((partialMixedScore ?? -1) - (200.0 / 3.0)) < 0.01)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 27, fly heading 260, correction, 270, hold short of runway 36", confidence: 0.95, audioStartTime: 0, audioEndTime: 4, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, crossing runway 27, heading 270, holding short of runway 36", confidence: 0.95, audioStartTime: 5, audioEndTime: 8, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+
+        // 3-digit ATC altitudes ("maintain 900 feet") are tokenized while airspeeds ("maintain 180 knots") are ignored
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 900 feet", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 50.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 900 feet", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, maintaining 900 feet", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 180 knots", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger", confidence: 0.95, audioStartTime: 3, audioEndTime: 4, flightPhase: "approach", speaker: "pilot"),
+        ]) == nil)
+
+        // Both explicit AND bare corrected negative questions score 0% via SpeakerMapper fallback, while statement keeps 100%
+        let explicitNegQuestion = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, confirm we should not cross runway 27, correction, do not cross runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "taxi"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(explicitNegQuestion.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: explicitNegQuestion).readbackAccuracyScore == 0.0)
+
+        let bareNegQuestion = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, confirm we should not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 6, flightPhase: "taxi"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(bareNegQuestion.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: bareNegQuestion).readbackAccuracyScore == 0.0)
+
+        let negStatement = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, will not cross runway 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(negStatement.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: negStatement).readbackAccuracyScore == 100.0)
+
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -3391,6 +3447,56 @@ struct PostFlightPipelineTests {
         #expect(try db.transcriptSegments(forFlight: prodGuardFlight).map(\.text) == ["Preserved prod resolver guard"])
         #expect(try db.radioScore(forFlight: prodGuardFlight)?.overallScore == 91.0)
         #expect(try db.transcriptRevision(forFlight: prodGuardFlight) == prodGuardRev)
+
+        // 3d) Replay staging holds a private regular copy across source overwrites/symlinks and rejects aliases
+        let replayA = prodRecordings.appendingPathComponent("replay-flight-a.wav")
+        let replayB = prodRecordings.appendingPathComponent("replay-flight-b.wav")
+        let replayAlias = prodRecordings.appendingPathComponent("replay-flight-alias.wav")
+        try FileManager.default.copyItem(at: originalChunk1Backup, to: replayA)
+        let replayBTmpDir = dir.appendingPathComponent("replay-b-tmp", isDirectory: true)
+        let replayBChunker = try ChunkedWAVRecorder(directoryURL: replayBTmpDir, chunkDurationSeconds: 10)
+        try await replayBChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 32_000, amplitude: -9500))
+        _ = try await replayBChunker.finish()
+        try FileManager.default.copyItem(at: replayBTmpDir.appendingPathComponent("chunk-00000000.wav"), to: replayB)
+        try FileManager.default.createSymbolicLink(at: replayAlias, withDestinationURL: replayB)
+
+        #expect(
+            ReplayViewModel.stageTrustedAudio(
+                storedPath: "efb-212/recordings/replay-flight-alias.wav",
+                recordingsRoot: prodRecordings,
+                appSupportRoot: prodAppSupport
+            ) == nil
+        )
+
+        let stagedReplayA = try #require(
+            ReplayViewModel.stageTrustedAudio(
+                storedPath: "efb-212/recordings/replay-flight-a.wav",
+                recordingsRoot: prodRecordings,
+                appSupportRoot: prodAppSupport
+            )
+        )
+        // Overwrite replayA on disk with flightB's 2-second -9500 WAV after staging but before ReplayEngine loads
+        let flightBData = try Data(contentsOf: replayB)
+        try flightBData.write(to: replayA, options: .atomic)
+
+        let replayFlightID = UUID()
+        let (activeReplayURL, replayDuration): (URL?, TimeInterval) = try await MainActor.run {
+            let replayEngine = ReplayEngine()
+            try replayEngine.loadFlight(flightID: replayFlightID, recordingDB: db, stagedAudio: stagedReplayA)
+            let url = replayEngine.activeAudioURL
+            let duration = replayEngine.totalDuration
+            let stagedSamples = try url.map { try sampleReader($0) } ?? []
+            #expect(stagedSamples.count == 16_000)
+            #expect(stagedSamples.first == 1200)
+            replayEngine.cleanup()
+            #expect(replayEngine.activeAudioURL == nil)
+            return (url, duration)
+        }
+        let activeURLUnwrapped = try #require(activeReplayURL)
+        #expect(activeURLUnwrapped.standardizedFileURL == stagedReplayA.fileURL.standardizedFileURL)
+        #expect(activeURLUnwrapped.standardizedFileURL != replayA.standardizedFileURL)
+        #expect(abs(replayDuration - 1.0) < 0.05)
+        #expect(!FileManager.default.fileExists(atPath: stagedReplayA.stagingRootURL.path))
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {
@@ -3838,77 +3944,6 @@ struct PostFlightPipelineTests {
         #expect(try db.transcriptSegments(forFlight: rffFlightID).isEmpty)
         #expect(try db.radioScores(forFlight: rffFlightID).isEmpty)
 
-        // 9) Nonblocking open + fstat rejects FIFO/special files immediately and enforces expected chunk byte cap in stage & stitch
-        let fifoPath = dir.appendingPathComponent("chunk-fifo.wav").path
-        #expect(fifoPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
-        let fifoChunk = VerifiedChunkInfo(
-            fileName: "chunk-00000000.wav",
-            fileURL: URL(fileURLWithPath: fifoPath),
-            receipt: nil,
-            frames: 16_000,
-            bytes: 32_044,
-            sha256: sealedBundle.chunks[0].sha256,
-            receiptVerified: false
-        )
-        let fifoBundle = LoadedFlightBundle(
-            directoryURL: sealedBundle.directoryURL,
-            manifest: sealedBundle.manifest,
-            audioProtocol: sealedBundle.audioProtocol,
-            chunks: [fifoChunk],
-            trackPoints: [],
-            phaseMarkers: [],
-            events: [],
-            files: [],
-            totalAudioDurationSeconds: 1.0,
-            totalBytes: 32_044
-        )
-        do {
-            _ = try FlightBundleReader.stageVerifiedBundle(fifoBundle)
-            Issue.record("Expected FlightBundleError.invalidManifest when staging FIFO chunk")
-        } catch let error as FlightBundleError {
-            guard case .invalidManifest = error else {
-                Issue.record("Unexpected error staging FIFO: \(error)")
-                return
-            }
-        }
-        do {
-            _ = try FlightBundleReader.stitchVerifiedChunks([fifoChunk], audioProtocol: sealedBundle.audioProtocol, destinationURL: stitchDest)
-            Issue.record("Expected FlightBundleError.invalidManifest when stitching FIFO chunk")
-        } catch let error as FlightBundleError {
-            guard case .invalidManifest = error else {
-                Issue.record("Unexpected error stitching FIFO: \(error)")
-                return
-            }
-        }
-        #expect(try Data(contentsOf: stitchDest) == sentinelData)
-
-        // Oversize chunk replacement (2.0s / 64,044 bytes vs expected 32,044 bytes) fails immediately via byte-count bound
-        let oversizeChunker = try ChunkedWAVRecorder(directoryURL: dir.appendingPathComponent("oversize-tmp", isDirectory: true), chunkDurationSeconds: 10)
-        try await oversizeChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 32_000, amplitude: 333))
-        _ = try await oversizeChunker.finish()
-        let oversizeWAV = dir.appendingPathComponent("oversize-tmp", isDirectory: true).appendingPathComponent("chunk-00000000.wav")
-        try Data(contentsOf: oversizeWAV).write(to: sealedBundle.chunks[1].fileURL, options: .atomic)
-        do {
-            _ = try FlightBundleReader.stageVerifiedBundle(sealedBundle)
-            Issue.record("Expected FlightBundleError.invalidManifest when staging oversize chunk")
-        } catch let error as FlightBundleError {
-            guard case .invalidManifest = error else {
-                Issue.record("Unexpected error staging oversize chunk: \(error)")
-                return
-            }
-        }
-        do {
-            _ = try FlightBundleReader.stitchVerifiedChunks(sealedBundle.chunks, audioProtocol: sealedBundle.audioProtocol, destinationURL: stitchDest)
-            Issue.record("Expected FlightBundleError.invalidManifest when stitching oversize chunk")
-        } catch let error as FlightBundleError {
-            guard case .invalidManifest = error else {
-                Issue.record("Unexpected error stitching oversize chunk: \(error)")
-                return
-            }
-        }
-        #expect(try Data(contentsOf: stitchDest) == sentinelData)
-
-        // 10) Non-stalling independent watchdog + retrying FIFO unblock teardown + timeout self-test + FIFO manifest discovery
         enum WatchdogOutcome<Value: Sendable>: Sendable {
             case finished(Result<Value, any Error>)
             case timedOut
@@ -4044,6 +4079,111 @@ struct PostFlightPipelineTests {
             }
             return (outcome, box)
         }
+
+        // 9) Nonblocking openat + fstat rejects FIFO at exact declared bundle chunk path immediately under bounded watchdog
+        let fifoDirectBundleDir = dir.appendingPathComponent("fifo-direct-bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: fifoDirectBundleDir, withIntermediateDirectories: true)
+        let refChunk0 = sealedBundle.chunks[0]
+        let fifoChunkURL = fifoDirectBundleDir.appendingPathComponent(refChunk0.fileName)
+        #expect(fifoChunkURL.path.withCString { Darwin.mkfifo($0, 0o600) } == 0)
+
+        let fifoChunk = VerifiedChunkInfo(
+            fileName: refChunk0.fileName,
+            fileURL: fifoChunkURL,
+            receipt: refChunk0.receipt,
+            frames: refChunk0.frames,
+            bytes: refChunk0.bytes,
+            sha256: refChunk0.sha256,
+            receiptVerified: refChunk0.receiptVerified
+        )
+        let fifoBundle = LoadedFlightBundle(
+            directoryURL: fifoDirectBundleDir,
+            manifest: sealedBundle.manifest,
+            audioProtocol: sealedBundle.audioProtocol,
+            chunks: [fifoChunk],
+            trackPoints: [],
+            phaseMarkers: [],
+            events: [],
+            files: [],
+            totalAudioDurationSeconds: 1.0,
+            totalBytes: refChunk0.bytes
+        )
+
+        let (stageFIFOOutcome, _) = await runWithIndependentFIFOWatchdog(
+            fifoPath: fifoChunkURL.path,
+            timeout: .seconds(5)
+        ) {
+            _ = try FlightBundleReader.stageVerifiedBundle(fifoBundle)
+            return true
+        }
+        switch stageFIFOOutcome {
+        case .timedOut:
+            Issue.record("stageVerifiedBundle blocked past 5-second watchdog deadline on FIFO chunk")
+        case .finished(.success):
+            Issue.record("Expected FlightBundleError.invalidManifest when staging FIFO chunk")
+        case .finished(.failure(let error)):
+            guard let fbError = error as? FlightBundleError,
+                  case .invalidManifest(let detail) = fbError else {
+                Issue.record("Unexpected error staging FIFO chunk: \(error)")
+                return
+            }
+            #expect(detail.localizedCaseInsensitiveContains("not a regular file"))
+        }
+
+        let (stitchFIFOOutcome, _) = await runWithIndependentFIFOWatchdog(
+            fifoPath: fifoChunkURL.path,
+            timeout: .seconds(5)
+        ) {
+            _ = try FlightBundleReader.stitchVerifiedChunks(
+                [fifoChunk],
+                audioProtocol: sealedBundle.audioProtocol,
+                destinationURL: stitchDest,
+                bundleDirectoryURL: fifoDirectBundleDir
+            )
+            return true
+        }
+        switch stitchFIFOOutcome {
+        case .timedOut:
+            Issue.record("stitchVerifiedChunks blocked past 5-second watchdog deadline on FIFO chunk")
+        case .finished(.success):
+            Issue.record("Expected FlightBundleError.invalidManifest when stitching FIFO chunk")
+        case .finished(.failure(let error)):
+            guard let fbError = error as? FlightBundleError,
+                  case .invalidManifest(let detail) = fbError else {
+                Issue.record("Unexpected error stitching FIFO chunk: \(error)")
+                return
+            }
+            #expect(detail.localizedCaseInsensitiveContains("not a regular file"))
+        }
+        #expect(try Data(contentsOf: stitchDest) == sentinelData)
+
+        // Oversize chunk replacement (2.0s / 64,044 bytes vs expected 32,044 bytes) fails immediately via byte-count bound
+        let oversizeChunker = try ChunkedWAVRecorder(directoryURL: dir.appendingPathComponent("oversize-tmp", isDirectory: true), chunkDurationSeconds: 10)
+        try await oversizeChunker.appendPCMBuffer(makePCMBuffer(sampleCount: 32_000, amplitude: 333))
+        _ = try await oversizeChunker.finish()
+        let oversizeWAV = dir.appendingPathComponent("oversize-tmp", isDirectory: true).appendingPathComponent("chunk-00000000.wav")
+        try Data(contentsOf: oversizeWAV).write(to: sealedBundle.chunks[1].fileURL, options: .atomic)
+        do {
+            _ = try FlightBundleReader.stageVerifiedBundle(sealedBundle)
+            Issue.record("Expected FlightBundleError.invalidManifest when staging oversize chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected error staging oversize chunk: \(error)")
+                return
+            }
+        }
+        do {
+            _ = try FlightBundleReader.stitchVerifiedChunks(sealedBundle.chunks, audioProtocol: sealedBundle.audioProtocol, destinationURL: stitchDest)
+            Issue.record("Expected FlightBundleError.invalidManifest when stitching oversize chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected error stitching oversize chunk: \(error)")
+                return
+            }
+        }
+        #expect(try Data(contentsOf: stitchDest) == sentinelData)
+
+        // 10) Non-stalling independent watchdog + retrying FIFO unblock teardown + timeout self-test + FIFO manifest discovery
 
         // 10a) Early-resolution watchdog determinism (settled before awaitOutcome), synchronized delayed FIFO reader, and bounded cleanup failure
         let earlyFinishBox = IndependentWatchdogBox<Int>()

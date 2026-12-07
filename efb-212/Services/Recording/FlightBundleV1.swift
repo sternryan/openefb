@@ -133,6 +133,22 @@ nonisolated struct StagedVerifiedBundle: Sendable {
     }
 }
 
+/// Capability token representing a standalone regular audio file copied into an isolated
+/// temporary directory after `openat(..., O_NOFOLLOW)` + `fstat` regular-file verification.
+nonisolated struct StagedAudioFile: Sendable {
+    let fileURL: URL
+    let stagingRootURL: URL
+
+    fileprivate init(fileURL: URL, stagingRootURL: URL) {
+        self.fileURL = fileURL
+        self.stagingRootURL = stagingRootURL
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: stagingRootURL)
+    }
+}
+
 nonisolated enum FlightBundleError: LocalizedError, Sendable, Equatable {
     case directoryNotFound(String)
     case invalidManifest(String)
@@ -889,21 +905,17 @@ nonisolated struct FlightBundleReader: Sendable {
         return (inFD, canonicalRoot.appendingPathComponent(relSubpath))
     }
 
-    /// Copy one regular audio file strictly within `trustedRoot` into `directoryURL` via `openat` + `O_NOFOLLOW`
-    /// + `fstat` regular-file validation and exclusive non-symlink destination creation.
+    /// Copy one regular audio file strictly within `trustedRoot` into an isolated temporary directory via
+    /// `openat` + `O_NOFOLLOW` + `fstat` regular-file validation, returning a `StagedAudioFile` capability token.
     static func stageRegularFile(
         from sourceURL: URL,
         trustedRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
-        into directoryURL: URL,
-        fileName: String
-    ) throws -> URL {
-        guard !fileName.isEmpty,
-              !fileName.contains("/"),
-              !fileName.contains("\\"),
-              fileName != ".",
-              fileName != ".." else {
-            throw FlightBundleError.invalidManifest("Invalid staged audio filename '\(fileName)'.")
-        }
+        fileNamePrefix: String = "standalone-source"
+    ) throws -> StagedAudioFile {
+        let cleanPrefix = fileNamePrefix.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let safePrefix = cleanPrefix.isEmpty ? "staged-audio" : cleanPrefix
+        let ext = sourceURL.pathExtension.filter { $0.isLetter || $0.isNumber }
+        let fileName = "\(safePrefix).\(ext.isEmpty ? "wav" : ext)"
 
         let (inFD, _) = try openTrustedRegularFileFD(from: sourceURL, trustedRoot: trustedRoot)
 
@@ -915,16 +927,18 @@ nonisolated struct FlightBundleReader: Sendable {
         defer { try? reader.close() }
 
         let fm = FileManager.default
-        try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        let stagedURL = directoryURL.appendingPathComponent(fileName)
-        let outFD = stagedURL.path.withCString { cPath in
-            Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
-        }
-        guard outFD >= 0 else {
-            throw FlightBundleError.invalidManifest("Failed to create staged audio \(fileName) (errno \(errno)).")
-        }
+        let stagingRootURL = fm.temporaryDirectory.appendingPathComponent("openefb-staged-audio-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingRootURL, withIntermediateDirectories: true)
 
         do {
+            let stagedURL = stagingRootURL.appendingPathComponent(fileName)
+            let outFD = stagedURL.path.withCString { cPath in
+                Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            }
+            guard outFD >= 0 else {
+                throw FlightBundleError.invalidManifest("Failed to create staged audio \(fileName) (errno \(errno)).")
+            }
+
             let writer = FileHandle(fileDescriptor: outFD, closeOnDealloc: true)
             while true {
                 let block = try reader.read(upToCount: 65_536) ?? Data()
@@ -937,9 +951,9 @@ nonisolated struct FlightBundleReader: Sendable {
             guard stagedValues.isRegularFile == true, stagedValues.isSymbolicLink != true else {
                 throw FlightBundleError.invalidManifest("Staged audio \(fileName) is not a regular non-symlink file.")
             }
-            return stagedURL
+            return StagedAudioFile(fileURL: stagedURL, stagingRootURL: stagingRootURL)
         } catch {
-            try? fm.removeItem(at: stagedURL)
+            try? fm.removeItem(at: stagingRootURL)
             throw error
         }
     }

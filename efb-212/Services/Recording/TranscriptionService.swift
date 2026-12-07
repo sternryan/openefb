@@ -1094,21 +1094,14 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             capturedRevision = nil
         }
 
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-tx-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempDir) }
-
-        let ext = audioURL.pathExtension.isEmpty ? "wav" : audioURL.pathExtension
-        let stagedAudioURL = try FlightBundleReader.stageRegularFile(
+        let stagedAudio = try FlightBundleReader.stageRegularFile(
             from: audioURL,
-            trustedRoot: trustedAudioRoot,
-            into: tempDir,
-            fileName: "standalone-source.\(ext)"
+            trustedRoot: trustedAudioRoot
         )
+        defer { stagedAudio.cleanup() }
         return try await transcribeStagedAudioFile(
             flightID: flightID,
-            stagedAudioURL: stagedAudioURL,
+            stagedAudio: stagedAudio,
             startedAt: startedAt,
             phaseMarkers: phaseMarkers,
             locale: locale,
@@ -1119,16 +1112,16 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         )
     }
 
-    /// Transcribe an audio file already safely staged into a temporary directory by the pipeline or `transcribeAudioFile`.
+    /// Transcribe a `StagedAudioFile` produced by `FlightBundleReader.stageRegularFile(from:trustedRoot:)`.
     @discardableResult
     func transcribeStagedAudioFile(
         flightID: UUID,
-        stagedAudioURL: URL,
+        stagedAudio: StagedAudioFile,
         startedAt: Date,
         phaseMarkers: [PhaseMarkerRecord] = [],
         locale: Locale = Locale(identifier: "en-US"),
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
-        persist: Bool = true,
+        persist: Bool = false,
         expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
@@ -1148,7 +1141,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
             capturedRevision = nil
         }
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
-        let raw = try await transcriber.transcribeChunk(at: stagedAudioURL, locale: locale)
+        let raw = try await transcriber.transcribeChunk(at: stagedAudio.fileURL, locale: locale)
         try Task.checkCancellation()
         let segments = buildNormalizedSegments(
             rawSegments: raw,

@@ -384,19 +384,17 @@ nonisolated enum PostFlightPipeline {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
-        let ext = audioURL.pathExtension.isEmpty ? "wav" : audioURL.pathExtension
-        let stagedAudioURL = try FlightBundleReader.stageRegularFile(
+        let stagedAudio = try FlightBundleReader.stageRegularFile(
             from: audioURL,
-            trustedRoot: trustedAudioRoot,
-            into: tempDir,
-            fileName: "standalone-source.\(ext)"
+            trustedRoot: trustedAudioRoot
         )
+        defer { stagedAudio.cleanup() }
 
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
         let rawSegments = try await transcriptionService.transcribeStagedAudioFile(
             flightID: flightID,
-            stagedAudioURL: stagedAudioURL,
+            stagedAudio: stagedAudio,
             startedAt: startedAt,
             phaseMarkers: phaseMarkers,
             locale: locale,
@@ -407,7 +405,7 @@ nonisolated enum PostFlightPipeline {
 
         return try await finishAnalysis(
             flightID: flightID,
-            audioURL: stagedAudioURL,
+            audioURL: stagedAudio.fileURL,
             rawSegments: rawSegments,
             expectedTranscriptRevision: resolvedRevision,
             ownAircraftTail: ownAircraftTail,
