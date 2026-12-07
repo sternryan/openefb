@@ -1027,8 +1027,23 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 5000 feet, maintain 180 knots, correction, maintain 190 knots", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "cruise", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, fly heading 270, maintain 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "cruise", speaker: "pilot"),
         ]) == 100.0)
+        // Heading-only readback must score 50.0, proving 5000 feet remained expected after speed correction
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 5000 feet, maintain 180 knots, correction, maintain 190 knots", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "cruise", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, fly heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "cruise", speaker: "pilot"),
+        ]) == 50.0)
 
-        // Bare replacement after ", correction, " inherits preceding refusal, whereas explicit "affirmative" resets it
+        // Speed/feet unit corrections after a flight-level clause must not inherit "maintain flight level"
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain flight level 190", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "cruise", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain flight level 180, correction, 190 knots", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "cruise", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain flight level 180", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "cruise", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain flight level 170, correction, 180 feet", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "cruise", speaker: "pilot"),
+        ]) == 0.0)
+
+        // Bare replacement after ", correction, " inherits preceding refusal or query, whereas explicit "affirmative"/"wilco" resets it
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 124.75, correction, 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Unable to contact tower 124.75, correction, 124.7", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
@@ -1037,6 +1052,14 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 124.75, correction, 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
             TranscriptSegmentRecord(flightID: flightID, text: "Unable to contact tower 124.75, correction, affirmative 124.7", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
         ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Confirm 124.75, correction, wilco 124.7", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 124.7", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Confirm 124.75, correction, 124.7", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "approach", speaker: "pilot"),
+        ]) == 0.0)
 
         let summary = calc.score(segments: threeFastPairs, ownAircraftTail: "N81234")
         #expect(summary.overallScore != nil && summary.overallScore! > 80.0)
@@ -3516,16 +3539,16 @@ struct PostFlightPipelineTests {
         try FileManager.default.copyItem(at: replayBTmpDir.appendingPathComponent("chunk-00000000.wav"), to: replayB)
         try FileManager.default.createSymbolicLink(at: replayAlias, withDestinationURL: replayB)
 
-        #expect(
-            ReplayViewModel.stageTrustedAudio(
+        #expect(throws: FlightBundleError.self) {
+            _ = try ReplayViewModel.stageTrustedAudio(
                 storedPath: "efb-212/recordings/replay-flight-alias.wav",
                 recordingsRoot: prodRecordings,
                 appSupportRoot: prodAppSupport
-            ) == nil
-        )
+            )
+        }
 
         let stagedReplayA = try #require(
-            ReplayViewModel.stageTrustedAudio(
+            try ReplayViewModel.stageTrustedAudio(
                 storedPath: "efb-212/recordings/replay-flight-a.wav",
                 recordingsRoot: prodRecordings,
                 appSupportRoot: prodAppSupport
@@ -3559,20 +3582,39 @@ struct PostFlightPipelineTests {
         try FileManager.default.copyItem(at: originalChunk1Backup, to: cancelSrc)
 
         actor AsyncStageGate {
-            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var enteredCont: CheckedContinuation<Bool, Never>?
             private var releaseCont: CheckedContinuation<Void, Never>?
             private var entered = false
             private var released = false
             private(set) var stagedRootURL: URL?
 
-            func waitEntered() async {
-                if entered { return }
-                await withCheckedContinuation { enteredCont = $0 }
+            func waitEntered(timeout: Duration = .seconds(5)) async -> Bool {
+                if entered { return true }
+                return await withCheckedContinuation { cont in
+                    if entered {
+                        cont.resume(returning: true)
+                        return
+                    }
+                    enteredCont = cont
+                    Task {
+                        try? await Task.sleep(for: timeout)
+                        await self.timeoutEnteredWait()
+                    }
+                }
+            }
+            private func timeoutEnteredWait() {
+                if let cont = enteredCont {
+                    enteredCont = nil
+                    cont.resume(returning: false)
+                }
+            }
+            func failEnteredIfPending() {
+                timeoutEnteredWait()
             }
             func recordStagedRoot(_ url: URL?) async {
                 stagedRootURL = url
                 entered = true
-                enteredCont?.resume()
+                enteredCont?.resume(returning: true)
                 enteredCont = nil
                 if released { return }
                 await withCheckedContinuation { releaseCont = $0 }
@@ -3608,17 +3650,28 @@ struct PostFlightPipelineTests {
         let activeLoadTask = try #require(
             await MainActor.run {
                 vm.loadFlight(flightRecord: cancelRecord, appState: cancelAppState, recordingDatabase: db) { storedPath in
-                    let staged = ReplayViewModel.stageTrustedAudio(
-                        storedPath: storedPath,
-                        recordingsRoot: prodRecordings,
-                        appSupportRoot: prodAppSupport
-                    )
-                    await stageGate.recordStagedRoot(staged?.stagingRootURL)
-                    return staged
+                    do {
+                        let staged = try ReplayViewModel.stageTrustedAudio(
+                            storedPath: storedPath,
+                            recordingsRoot: prodRecordings,
+                            appSupportRoot: prodAppSupport
+                        )
+                        await stageGate.recordStagedRoot(staged?.stagingRootURL)
+                        return staged
+                    } catch {
+                        await stageGate.failEnteredIfPending()
+                        throw error
+                    }
                 }
             }
         )
-        await stageGate.waitEntered()
+        let enteredCancelGate = await stageGate.waitEntered()
+        #expect(enteredCancelGate == true)
+        if !enteredCancelGate {
+            await stageGate.release()
+            await activeLoadTask.value
+            return
+        }
         let lateStagedRoot = try #require(await stageGate.stagedRootURL)
         #expect(FileManager.default.fileExists(atPath: lateStagedRoot.path))
         #expect(await MainActor.run { vm.isLoading } == true)
@@ -3633,29 +3686,76 @@ struct PostFlightPipelineTests {
         #expect(await MainActor.run { vm.replayEngine.activeAudioURL } == nil)
         #expect(!FileManager.default.fileExists(atPath: lateStagedRoot.path))
 
-        // 3e) Multi-block cooperative cancellation inside ReplayViewModel.loadFlight cancels stageRegularFile mid-copy
+        // 3e) Direct task cancellation clears isLoading and stops multi-block stageRegularFile mid-copy
         let multiBlockSrc = prodRecordings.appendingPathComponent("replay-cancel-multiblock.wav")
         try Data(repeating: 0x5A, count: 200_000).write(to: multiBlockSrc)
+        enum MultiBlockGateError: Error {
+            case releaseTimedOut
+        }
         final class MultiBlockCopyGate: @unchecked Sendable {
-            let block0Entered = DispatchSemaphore(value: 0)
             let block0Release = DispatchSemaphore(value: 0)
-            let lock = NSLock()
-            var copiedBlockIndices: [Int] = []
-            var sawCancellationError = false
+            private let lock = NSLock()
+            private var entered = false
+            private var enteredCont: CheckedContinuation<Bool, Never>?
+            private var copiedBlockIndices: [Int] = []
+            private var sawCancellationError = false
+            private var releaseTimedOut = false
+
             func recordBlock(_ idx: Int) {
-                lock.lock()
-                copiedBlockIndices.append(idx)
-                lock.unlock()
+                lock.withLock {
+                    copiedBlockIndices.append(idx)
+                }
+            }
+            func signalBlock0Entered() {
+                let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+                    entered = true
+                    let c = enteredCont
+                    enteredCont = nil
+                    return c
+                }
+                cont?.resume(returning: true)
+            }
+            private func timeoutWait() {
+                let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+                    let c = enteredCont
+                    enteredCont = nil
+                    return c
+                }
+                cont?.resume(returning: false)
+            }
+            func waitForBlock0Entered(timeout: Duration = .seconds(5)) async -> Bool {
+                await withCheckedContinuation { cont in
+                    let alreadyEntered: Bool = lock.withLock {
+                        if entered {
+                            return true
+                        }
+                        enteredCont = cont
+                        return false
+                    }
+                    if alreadyEntered {
+                        cont.resume(returning: true)
+                        return
+                    }
+                    Task.detached { [self] in
+                        try? await Task.sleep(for: timeout)
+                        self.timeoutWait()
+                    }
+                }
             }
             func markCancelledError() {
-                lock.lock()
-                sawCancellationError = true
-                lock.unlock()
+                lock.withLock {
+                    sawCancellationError = true
+                }
             }
-            var snapshot: (blocks: [Int], sawCancelled: Bool) {
-                lock.lock()
-                defer { lock.unlock() }
-                return (copiedBlockIndices, sawCancellationError)
+            func markReleaseTimedOut() {
+                lock.withLock {
+                    releaseTimedOut = true
+                }
+            }
+            var snapshot: (blocks: [Int], sawCancelled: Bool, releaseTimedOut: Bool) {
+                lock.withLock {
+                    (copiedBlockIndices, sawCancellationError, releaseTimedOut)
+                }
             }
         }
         let multiGate = MultiBlockCopyGate()
@@ -3677,30 +3777,33 @@ struct PostFlightPipelineTests {
                             onBlockCopied: { blockIndex in
                                 multiGate.recordBlock(blockIndex)
                                 if blockIndex == 0 {
-                                    multiGate.block0Entered.signal()
-                                    _ = multiGate.block0Release.wait(timeout: .now() + 5)
+                                    multiGate.signalBlock0Entered()
+                                    if multiGate.block0Release.wait(timeout: .now() + 5) == .timedOut {
+                                        multiGate.markReleaseTimedOut()
+                                        throw MultiBlockGateError.releaseTimedOut
+                                    }
                                 }
                             }
                         )
-                    } catch is CancellationError {
+                    } catch let cancelErr as CancellationError {
                         multiGate.markCancelledError()
-                        return nil
-                    } catch {
-                        return nil
+                        throw cancelErr
                     }
                 }
             }
         )
-        #expect(multiGate.block0Entered.wait(timeout: .now() + 5) == .success)
-        await MainActor.run {
-            multiVM.cleanup()
-        }
+        defer { multiGate.block0Release.signal() }
+        let enteredBlock0 = await multiGate.waitForBlock0Entered()
+        #expect(enteredBlock0 == true)
+        multiLoadTask.cancel()
         multiGate.block0Release.signal()
         await multiLoadTask.value
         let multiSnap = multiGate.snapshot
+        #expect(multiSnap.releaseTimedOut == false)
         #expect(multiSnap.sawCancelled == true)
         #expect(multiSnap.blocks == [0])
         #expect(await MainActor.run { multiVM.isLoading } == false)
+        #expect(await MainActor.run { multiVM.loadError } == nil)
         #expect(await MainActor.run { multiVM.replayEngine.activeAudioURL } == nil)
 
         // 3f) Mid-load quarantine clears isLoading and populates loadError while cleaning staged file
@@ -3716,17 +3819,28 @@ struct PostFlightPipelineTests {
         let qTask = try #require(
             await MainActor.run {
                 qVM.loadFlight(flightRecord: qRecord, appState: cancelAppState, recordingDatabase: db) { storedPath in
-                    let staged = ReplayViewModel.stageTrustedAudio(
-                        storedPath: storedPath,
-                        recordingsRoot: prodRecordings,
-                        appSupportRoot: prodAppSupport
-                    )
-                    await qGate.recordStagedRoot(staged?.stagingRootURL)
-                    return staged
+                    do {
+                        let staged = try ReplayViewModel.stageTrustedAudio(
+                            storedPath: storedPath,
+                            recordingsRoot: prodRecordings,
+                            appSupportRoot: prodAppSupport
+                        )
+                        await qGate.recordStagedRoot(staged?.stagingRootURL)
+                        return staged
+                    } catch {
+                        await qGate.failEnteredIfPending()
+                        throw error
+                    }
                 }
             }
         )
-        await qGate.waitEntered()
+        let enteredQGate = await qGate.waitEntered()
+        #expect(enteredQGate == true)
+        if !enteredQGate {
+            await qGate.release()
+            await qTask.value
+            return
+        }
         let qStagedRoot = try #require(await qGate.stagedRootURL)
         #expect(FileManager.default.fileExists(atPath: qStagedRoot.path))
         await MainActor.run {
@@ -3738,6 +3852,51 @@ struct PostFlightPipelineTests {
         #expect(await MainActor.run { qVM.loadError } != nil)
         #expect(await MainActor.run { qVM.replayEngine.activeAudioURL } == nil)
         #expect(!FileManager.default.fileExists(atPath: qStagedRoot.path))
+
+        // 3g) Ordinary staging copy error surfaces loadError instead of opening silent zero-audio replay;
+        //     track-only flight (audioFileURL == nil) still succeeds without error.
+        let errVM = await MainActor.run { ReplayViewModel() }
+        let errRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
+            let r = SchemaV1.FlightRecord()
+            r.id = UUID()
+            r.audioFileURL = "efb-212/recordings/replay-cancel-src.wav"
+            return r
+        }
+        let errTask = try #require(
+            await MainActor.run {
+                errVM.loadFlight(flightRecord: errRecord, appState: cancelAppState, recordingDatabase: db) { storedPath in
+                    try ReplayViewModel.stageTrustedAudio(
+                        storedPath: storedPath,
+                        recordingsRoot: prodRecordings,
+                        appSupportRoot: prodAppSupport,
+                        onBlockCopied: { _ in
+                            throw POSIXError(.ENOSPC)
+                        }
+                    )
+                }
+            }
+        )
+        await errTask.value
+        #expect(await MainActor.run { errVM.isLoading } == false)
+        #expect(await MainActor.run { errVM.loadError } != nil)
+        #expect(await MainActor.run { errVM.replayEngine.activeAudioURL } == nil)
+
+        let trackOnlyVM = await MainActor.run { ReplayViewModel() }
+        let trackOnlyRecord = await MainActor.run { () -> SchemaV1.FlightRecord in
+            let r = SchemaV1.FlightRecord()
+            r.id = UUID()
+            r.audioFileURL = nil
+            return r
+        }
+        let trackOnlyTask = try #require(
+            await MainActor.run {
+                trackOnlyVM.loadFlight(flightRecord: trackOnlyRecord, appState: cancelAppState, recordingDatabase: db)
+            }
+        )
+        await trackOnlyTask.value
+        #expect(await MainActor.run { trackOnlyVM.isLoading } == false)
+        #expect(await MainActor.run { trackOnlyVM.loadError } == nil)
+        #expect(await MainActor.run { trackOnlyVM.replayEngine.activeAudioURL } == nil)
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {
@@ -4806,23 +4965,19 @@ struct PostFlightPipelineTests {
         }
         #expect(try Data(contentsOf: stitchDest) == sentinelData)
 
-        // Lower-bound malformed/negative receipt & byte counts must throw invalidManifest before subtraction and preserve destination
-        let badReceipts: [ChunkReceiptV1?] = [
-            nil,
-            ChunkReceiptV1(bytes: 32_044, frames: 1, sha256: "", startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil),
-            ChunkReceiptV1(bytes: 20, frames: 0, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil),
-            ChunkReceiptV1(bytes: -100, frames: 0, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil),
-            ChunkReceiptV1(bytes: Int64.min, frames: 0, sha256: refChunk0.sha256, startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil),
+        // Missing or empty-SHA receipts must throw invalidManifest and preserve destination
+        let unverifiedMissingReceipts: [(receipt: ChunkReceiptV1?, chunkBytes: Int64)] = [
+            (nil, refChunk0.bytes),
+            (ChunkReceiptV1(bytes: refChunk0.bytes, frames: refChunk0.frames, sha256: "", startedUTC: "2026-12-07T00:00:00Z", endedUTC: "2026-12-07T00:00:01Z", salvaged: nil), refChunk0.bytes),
         ]
-        for badReceipt in badReceipts {
-            let chunkByteCount: Int64 = badReceipt?.bytes ?? 20
+        for entry in unverifiedMissingReceipts {
             let badChunks = [
                 VerifiedChunkInfo(
-                    fileName: "chunk-00000000.wav",
-                    fileURL: sealedBundle.chunks[0].fileURL,
-                    receipt: badReceipt,
-                    frames: 0,
-                    bytes: chunkByteCount,
+                    fileName: refChunk0.fileName,
+                    fileURL: refChunk0.fileURL,
+                    receipt: entry.receipt,
+                    frames: refChunk0.frames,
+                    bytes: entry.chunkBytes,
                     sha256: refChunk0.sha256,
                     receiptVerified: false
                 ),
@@ -4834,10 +4989,55 @@ struct PostFlightPipelineTests {
                     destinationURL: stitchDest,
                     bundleDirectoryURL: sealedBundle.directoryURL
                 )
-                Issue.record("Expected FlightBundleError.invalidManifest for lower-bound invalid receipt/bytes")
+                Issue.record("Expected FlightBundleError.invalidManifest for missing/empty receipt")
             } catch let error as FlightBundleError {
                 guard case .invalidManifest = error else {
-                    Issue.record("Unexpected error for invalid lower-bound receipt/bytes: \(error)")
+                    Issue.record("Unexpected error for missing/empty receipt: \(error)")
+                    return
+                }
+            }
+            #expect(try Data(contentsOf: stitchDest) == sentinelData)
+        }
+
+        // Verified-receipt lower-bound byte counts (<44, negative, Int64.min) must throw invalidManifest without trapping
+        let invalidVerifiedBytePairs: [(receiptBytes: Int64, chunkBytes: Int64)] = [
+            (20, 20),
+            (-100, -100),
+            (Int64.min, Int64.min),
+            (Int64.min, refChunk0.bytes),
+            (refChunk0.bytes, -1),
+        ]
+        for pair in invalidVerifiedBytePairs {
+            let badVerifiedReceipt = ChunkReceiptV1(
+                bytes: pair.receiptBytes,
+                frames: refChunk0.frames,
+                sha256: refChunk0.sha256,
+                startedUTC: refChunk0.receipt?.startedUTC ?? "2026-12-07T00:00:00Z",
+                endedUTC: refChunk0.receipt?.endedUTC ?? "2026-12-07T00:00:01Z",
+                salvaged: refChunk0.receipt?.salvaged
+            )
+            let badVerifiedChunks = [
+                VerifiedChunkInfo(
+                    fileName: refChunk0.fileName,
+                    fileURL: refChunk0.fileURL,
+                    receipt: badVerifiedReceipt,
+                    frames: refChunk0.frames,
+                    bytes: pair.chunkBytes,
+                    sha256: refChunk0.sha256,
+                    receiptVerified: true
+                ),
+            ]
+            do {
+                _ = try FlightBundleReader.stitchVerifiedChunks(
+                    badVerifiedChunks,
+                    audioProtocol: sealedBundle.audioProtocol,
+                    destinationURL: stitchDest,
+                    bundleDirectoryURL: sealedBundle.directoryURL
+                )
+                Issue.record("Expected FlightBundleError.invalidManifest for verified-receipt lower-bound bytes \(pair)")
+            } catch let error as FlightBundleError {
+                guard case .invalidManifest = error else {
+                    Issue.record("Unexpected error for verified-receipt lower-bound bytes \(pair): \(error)")
                     return
                 }
             }

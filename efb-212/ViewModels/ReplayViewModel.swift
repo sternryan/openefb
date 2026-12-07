@@ -98,15 +98,18 @@ final class ReplayViewModel {
         recordingsRoot: URL? = nil,
         appSupportRoot: URL? = nil,
         onBlockCopied: (@Sendable (Int) throws -> Void)? = nil
-    ) -> StagedAudioFile? {
+    ) throws -> StagedAudioFile? {
+        guard let storedPath, !storedPath.isEmpty else {
+            return nil
+        }
         guard let resolved = resolveCandidateAudioURL(
             storedPath: storedPath,
             recordingsRoot: recordingsRoot,
             appSupportRoot: appSupportRoot
         ) else {
-            return nil
+            throw FlightBundleError.invalidManifest("Could not resolve recordings directory for flight audio.")
         }
-        return try? FlightBundleReader.stageRegularFile(
+        return try FlightBundleReader.stageRegularFile(
             from: resolved.candidateURL,
             trustedRoot: resolved.rawRecordingsRoot,
             fileNamePrefix: "replay-audio",
@@ -121,7 +124,7 @@ final class ReplayViewModel {
         flightRecord: SchemaV1.FlightRecord,
         appState: AppState,
         recordingDatabase: RecordingDatabase? = nil,
-        audioStager: (@Sendable (String?) async -> StagedAudioFile?)? = nil
+        audioStager: (@Sendable (String?) async throws -> StagedAudioFile?)? = nil
     ) -> Task<Void, Never>? {
         loadTask?.cancel()
         loadTask = nil
@@ -146,24 +149,47 @@ final class ReplayViewModel {
 
         let flightID = flightRecord.id
         let storedAudioPath = flightRecord.audioFileURL
-        let stager: @Sendable (String?) async -> StagedAudioFile? = audioStager ?? { path in
-            Self.stageTrustedAudio(storedPath: path)
+        let stager: @Sendable (String?) async throws -> StagedAudioFile? = audioStager ?? { path in
+            try Self.stageTrustedAudio(storedPath: path)
         }
 
         let task = Task { [weak self] in
             let stagingWorker = Task.detached(priority: .userInitiated) {
-                await stager(storedAudioPath)
+                try await stager(storedAudioPath)
             }
-            let stagedAudio = await withTaskCancellationHandler {
-                await stagingWorker.value
-            } onCancel: {
-                stagingWorker.cancel()
+            let stagedAudio: StagedAudioFile?
+            do {
+                stagedAudio = try await withTaskCancellationHandler {
+                    try await stagingWorker.value
+                } onCancel: {
+                    stagingWorker.cancel()
+                }
+            } catch is CancellationError {
+                guard let self, self.loadGeneration == myGen else { return }
+                self.isLoading = false
+                return
+            } catch {
+                guard let self, self.loadGeneration == myGen else { return }
+                if Task.isCancelled {
+                    self.isLoading = false
+                    return
+                }
+                self.loadError = "Failed to stage flight audio: \(error.localizedDescription)"
+                self.isLoading = false
+                return
             }
 
-            guard let self,
-                  !Task.isCancelled,
-                  self.loadGeneration == myGen else {
+            guard let self else {
                 stagedAudio?.cleanup()
+                return
+            }
+            guard self.loadGeneration == myGen else {
+                stagedAudio?.cleanup()
+                return
+            }
+            guard !Task.isCancelled else {
+                stagedAudio?.cleanup()
+                self.isLoading = false
                 return
             }
 

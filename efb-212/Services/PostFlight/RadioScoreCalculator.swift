@@ -97,6 +97,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
         )
     }()
 
+    private static let queryCorrectionResetRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:but|however|instead|affirmative|wilco|roger|able)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
     private static let commaTrailingRefusalRegex: NSRegularExpression = {
         try! NSRegularExpression(
             pattern: "^\\s*,\\s*(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can't)\\s*(?:$|[.;!?]|,)",
@@ -148,7 +155,18 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }()
 
     private static let bareNumericPostCorrectionRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+        try! NSRegularExpression(
+            pattern: "^(\\s*,?\\s*)(\\d{3,5})(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|mach)\\b)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let postNumericAngleUnitRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "^\\s*(?:degrees|deg)\\b", options: [.caseInsensitive])
+    }()
+
+    private static let postNumericAltitudeUnitRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "^\\s*(?:feet|ft|msl)\\b", options: [.caseInsensitive])
     }()
 
     private static let clauseSquawkHintRegex: NSRegularExpression = {
@@ -503,7 +521,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         if hasPrecedingCorrectionClauseSubject(
             sentencePrefix: sentencePrefix,
             localClause: localStr,
-            resetRegex: refusalContrastPivotRegex,
+            resetRegex: queryCorrectionResetRegex,
             evaluatePriorClause: { priorStr in
                 isRequestOrQuery(in: priorStr, matchRange: priorStr.endIndex..<priorStr.endIndex)
             }
@@ -673,13 +691,20 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 continue
             }
             let digits = String(tail[digitsRange])
+            let postDigits = String(tail[digitsRange.upperBound...])
+            let postDigitsNS = NSRange(postDigits.startIndex..<postDigits.endIndex, in: postDigits)
+            let hasAngleUnit = postNumericAngleUnitRegex.firstMatch(in: postDigits, options: [], range: postDigitsNS) != nil
+            let hasAltitudeUnit = postNumericAltitudeUnitRegex.firstMatch(in: postDigits, options: [], range: postDigitsNS) != nil
 
             var insertedKeyword: String?
             if digits.count == 4,
+               !hasAngleUnit,
+               !hasAltitudeUnit,
                let sqMatch = clauseSquawkHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                let hintRange = Range(sqMatch.range, in: priorClause) {
                 insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "squawk "
             } else if digits.count == 3,
+                      !hasAltitudeUnit,
                       let hdgMatch = clauseHeadingHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(hdgMatch.range, in: priorClause) {
                 let dir1 = Range(hdgMatch.range(at: 1), in: priorClause).map { String(priorClause[$0]).lowercased() }
@@ -687,10 +712,13 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 let baseHeading = (dir1 ?? dir2).map { "\($0) heading " } ?? "heading "
                 insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + baseHeading
             } else if digits.count == 3,
+                      !hasAngleUnit,
+                      !hasAltitudeUnit,
                       let flHint = clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(flHint.range, in: priorClause) {
                 insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "maintain flight level "
-            } else if let altHint = clauseAltitudeHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
+            } else if !hasAngleUnit,
+                      let altHint = clauseAltitudeHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(altHint.range, in: priorClause) {
                 insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "maintain "
             }
@@ -1207,7 +1235,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
                 let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
-                pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d)"
+                pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach|feet|ft|msl)\\b)"
             } else {
                 let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*(?:knots|kts|kt|degrees|deg|mach)\\b)"
                 pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escaped)\(nonAltitudeUnitLookahead))"
