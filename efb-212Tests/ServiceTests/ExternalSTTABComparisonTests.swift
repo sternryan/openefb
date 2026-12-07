@@ -150,7 +150,7 @@ struct ExternalSTTABComparisonTests {
         #expect(ExternalTranscriptionConfig.validatedBaseURL(from: "  https://stt.example.com/proxy/  ")?.absoluteString == "https://stt.example.com/proxy")
 
         // Saving secret token must never write the token into UserDefaults
-        let secret = "sk-test-never-in-defaults-\(UUID().uuidString)"
+        let secret = "fixture-token-value-\(UUID().uuidString)"
         try store.saveToken(secret)
         #expect(try store.loadToken() == secret)
         store.saveConfig(ExternalTranscriptionConfig(
@@ -220,7 +220,7 @@ struct ExternalSTTABComparisonTests {
             return (notFound, Data())
         }
 
-        let token = "secret-bearer-token-\(UUID().uuidString)"
+        let token = "fixture-auth-value-\(UUID().uuidString)"
         let client = ExternalSTTClient(
             baseURL: try #require(URL(string: "http://\(host)")),
             modelID: "model-a",
