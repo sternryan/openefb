@@ -189,6 +189,7 @@ struct ExternalSTTABComparisonTests {
             modelID: "whisper-large-v3"
         ))
         let builtClientB = try store.buildClient()
+        #expect(builtClientB.baseURL == providerBHostURL)
         #expect(builtClientB.apiToken == nil)
 
         try store.deleteToken(for: providerAURL)
@@ -496,12 +497,16 @@ struct ExternalSTTABComparisonTests {
         let seenHeaders = NSLock()
         var authSentToA: String?
         var authSentToB: String?
+        var bCalls = 0
         MockSTTURLProtocol.registerHandler(forHost: hostA) { req in
             seenHeaders.withLock { authSentToA = req.value(forHTTPHeaderField: "Authorization") }
             return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"data":[{"id":"m-a"}]}"#.utf8))
         }
         MockSTTURLProtocol.registerHandler(forHost: hostB) { req in
-            seenHeaders.withLock { authSentToB = req.value(forHTTPHeaderField: "Authorization") }
+            seenHeaders.withLock {
+                bCalls += 1
+                authSentToB = req.value(forHTTPHeaderField: "Authorization")
+            }
             return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"data":[{"id":"m-b"}]}"#.utf8))
         }
         let session = makeMockSession()
@@ -510,15 +515,17 @@ struct ExternalSTTABComparisonTests {
         let valA = "prov-a"
         try switchStore.saveToken(valA, for: urlA)
         switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: true, baseURLString: urlA.absoluteString, modelID: "m-a"))
-        _ = try await switchStore.buildClient(session: session).testConnection()
+        #expect(try await switchStore.buildClient(session: session).testConnection() == ["m-a"])
         #expect(seenHeaders.withLock { authSentToA } == "Bearer \(valA)")
         // Switch baseURL to hostB without saving a token for hostB (nor enabling External STT requirement on Test Connection)
         switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: false, baseURLString: urlB.absoluteString, modelID: "m-b"))
         let connClientB = ExternalSTTClient(baseURL: urlB, modelID: "m-b", apiToken: try switchStore.loadToken(for: urlB), session: session)
-        _ = try await connClientB.testConnection()
+        #expect(try await connClientB.testConnection() == ["m-b"])
+        #expect(seenHeaders.withLock { bCalls } == 1)
         #expect(seenHeaders.withLock { authSentToB } == nil)
         switchStore.saveConfig(ExternalTranscriptionConfig(isEnabled: true, baseURLString: urlB.absoluteString, modelID: "m-b"))
-        _ = try await switchStore.buildClient(session: session).testConnection()
+        #expect(try await switchStore.buildClient(session: session).testConnection() == ["m-b"])
+        #expect(seenHeaders.withLock { bCalls } == 2)
         #expect(seenHeaders.withLock { authSentToB } == nil)
 
         // Mid-run deletion must prevent ABComparisonRunner from resurrecting deleted ab_comparison_runs
