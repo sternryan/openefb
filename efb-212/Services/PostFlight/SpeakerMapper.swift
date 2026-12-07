@@ -61,7 +61,15 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
             ("line up and wait", 0.9),
             ("frequency change approved", 0.9),
         ]
+        let hasClimbDescendMaintain = lower.contains("climb and maintain") || lower.contains("descend and maintain")
+        let hasSpecificContact = lower.contains("contact tower")
+            || lower.contains("contact approach")
+            || lower.contains("contact departure")
+            || lower.contains("contact center")
+            || lower.contains("radar contact")
         for (pattern, weight) in atcPatterns where lower.contains(pattern) {
+            if pattern == "maintain " && hasClimbDescendMaintain { continue }
+            if pattern == "contact " && hasSpecificContact { continue }
             atcScore += weight
         }
 
@@ -92,11 +100,14 @@ nonisolated struct CockpitSpeakerDetector: Sendable {
         }
         // Pilot readbacks often start with a standard acknowledgment and repeat ATC clearance words.
         let trimmedLower = lower.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedLower.hasPrefix("roger")
-            || trimmedLower.hasPrefix("wilco")
-            || trimmedLower.hasPrefix("affirm")
-            || trimmedLower.hasPrefix("unable") {
+        let hasPilotAckOpener = trimmedLower.range(
+            of: "^(?:roger|wilco|affirm|unable)\\b",
+            options: .regularExpression
+        ) != nil
+        if hasPilotAckOpener {
             pilotScore += 0.5
+            // Pilot readbacks echo ATC clearance phrases verbatim; attenuate echoed ATC weight cleanly.
+            atcScore *= 0.25
         }
 
         let copilotPatterns: [(String, Float)] = [

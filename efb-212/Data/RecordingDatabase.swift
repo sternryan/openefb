@@ -355,10 +355,17 @@ final class RecordingDatabase: @unchecked Sendable {
 
     // MARK: - Transcript Segment CRUD
 
-    /// Insert a single transcript segment (only isFinal segments).
+    /// Insert a single transcript segment (only isFinal segments) and invalidate derived radio scores
+    /// whenever speech content changes (recorded interruption markers are excluded from scoring).
     nonisolated func insertTranscript(_ segment: TranscriptSegmentRecord) throws {
         try dbPool.write { db in
             try segment.insert(db)
+            if !segment.text.hasPrefix("[INTERRUPTION:") {
+                try db.execute(
+                    sql: "DELETE FROM radio_scores WHERE flightID = ?",
+                    arguments: [segment.flightID]
+                )
+            }
         }
     }
 

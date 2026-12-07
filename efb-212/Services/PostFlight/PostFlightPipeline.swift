@@ -267,6 +267,8 @@ nonisolated enum PostFlightPipeline {
     }
 
     /// Run complete offline post-flight analysis over a verified Capture Bundle v1.
+    /// Copies and verifies every chunk once into an isolated staging directory so both
+    /// transcription and diarization operate on the exact same verified bytes.
     @discardableResult
     static func run(
         bundle: LoadedFlightBundle,
@@ -279,13 +281,72 @@ nonisolated enum PostFlightPipeline {
         noisePreprocessor: NoisePreprocessor? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
-        let flightID = bundle.manifest.flightID
+        try Task.checkCancellation()
+        guard !bundle.chunks.isEmpty else {
+            throw PostFlightPipelineError.bundleVerificationFailed("Bundle contains no verified audio chunks.")
+        }
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-postflight-\(UUID().uuidString)", isDirectory: true)
+        let stagedDir = tempDir.appendingPathComponent("staged", isDirectory: true)
+        try fm.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        var stagedChunks: [VerifiedChunkInfo] = []
+        for chunk in bundle.chunks.sorted(by: { $0.fileName < $1.fileName }) {
+            let stagedURL = stagedDir.appendingPathComponent(chunk.fileName)
+            let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
+            guard !expectedSHA.isEmpty else {
+                throw PostFlightPipelineError.bundleVerificationFailed("Missing SHA-256 digest for chunk \(chunk.fileName).")
+            }
+            do {
+                try fm.copyItem(at: chunk.fileURL, to: stagedURL)
+                let actualSHA = try BundleFormatting.sha256Hex(fileURL: stagedURL).lowercased()
+                guard actualSHA == expectedSHA else {
+                    throw PostFlightPipelineError.bundleVerificationFailed(
+                        "SHA-256 mismatch staging \(chunk.fileName): expected \(expectedSHA), got \(actualSHA)."
+                    )
+                }
+            } catch let error as PostFlightPipelineError {
+                throw error
+            } catch {
+                throw PostFlightPipelineError.bundleVerificationFailed(
+                    "Failed to stage verified chunk \(chunk.fileName): \(error.localizedDescription)"
+                )
+            }
+            stagedChunks.append(
+                VerifiedChunkInfo(
+                    fileName: chunk.fileName,
+                    fileURL: stagedURL,
+                    receipt: chunk.receipt,
+                    frames: chunk.frames,
+                    bytes: chunk.bytes,
+                    sha256: expectedSHA,
+                    receiptVerified: chunk.receiptVerified
+                )
+            )
+        }
+
+        let stagedBundle = LoadedFlightBundle(
+            directoryURL: bundle.directoryURL,
+            manifest: bundle.manifest,
+            audioProtocol: bundle.audioProtocol,
+            chunks: stagedChunks,
+            trackPoints: bundle.trackPoints,
+            phaseMarkers: bundle.phaseMarkers,
+            events: bundle.events,
+            files: bundle.files,
+            totalAudioDurationSeconds: bundle.totalAudioDurationSeconds,
+            totalBytes: bundle.totalBytes
+        )
+
+        let flightID = stagedBundle.manifest.flightID
         let dbMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
-        let phaseMarkers = dbMarkers.isEmpty ? bundle.phaseMarkers : dbMarkers
+        let phaseMarkers = dbMarkers.isEmpty ? stagedBundle.phaseMarkers : dbMarkers
 
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
         let rawSegments = try await transcriptionService.transcribeBundle(
-            bundle,
+            stagedBundle,
             phaseMarkers: phaseMarkers,
             locale: locale,
             chunkTranscriber: chunkTranscriber,
@@ -293,17 +354,16 @@ nonisolated enum PostFlightPipeline {
             onProgress: { frac in onProgress?(0.55 * frac) }
         )
 
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-postflight-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempDir) }
-
         let workingAudioURL: URL
-        if bundle.chunks.count == 1, let onlyChunk = bundle.chunks.first {
+        if stagedChunks.count == 1, let onlyChunk = stagedChunks.first {
             workingAudioURL = onlyChunk.fileURL
         } else {
             let stitchedTemp = tempDir.appendingPathComponent("stitched.wav")
-            _ = try FlightBundleReader.stitchChunksToWAV(bundleURL: bundle.directoryURL, destinationURL: stitchedTemp)
+            _ = try FlightBundleReader.stitchWAVFiles(
+                stagedChunks.map(\.fileURL),
+                audioProtocol: stagedBundle.audioProtocol,
+                destinationURL: stitchedTemp
+            )
             workingAudioURL = stitchedTemp
         }
 

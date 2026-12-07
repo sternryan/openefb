@@ -49,12 +49,27 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }()
 
     private static let atcRunwayRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\brunway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+        try! NSRegularExpression(pattern: "\\b(?:(hold\\s+short(?:\\s+of)?|cross|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))\\s+)?runway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
 
     private static let pilotRunwayRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\b(?:runway|rwy|hold\\s+short(?:\\s+of)?(?:\\s+runway)?|cleared\\s+(?:for\\s+takeoff|to\\s+land)(?:\\s+runway)?)\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+        try! NSRegularExpression(pattern: "\\b(?:(hold(?:ing)?\\s+short(?:\\s+of)?|cross(?:ing)?|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))\\s+(?:(?:runway|rwy)\\s+)?|(?:runway|rwy)\\s+)(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
     }()
+
+    static func normalizeRunwayAction(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let lower = raw
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if lower.hasPrefix("hold") { return "hold_short" }
+        if lower.hasPrefix("cross") { return "cross" }
+        if lower.hasPrefix("line up") { return "line_up_and_wait" }
+        if lower.contains("takeoff") { return "takeoff" }
+        if lower.contains("land") { return "land" }
+        return nil
+    }
 
     private static let atcHeadingRegex: NSRegularExpression = {
         try! NSRegularExpression(pattern: "\\b(?:(?:turn\\s+)?(left|right)\\s+)?heading\\s+(\\d{3})(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
@@ -291,11 +306,15 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 }
             }
         }
-        for match in atcRunwayRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 2 {
-            if let swiftRange = Range(match.range(at: 1), in: text) {
-                let normalized = normalizeRunwayDesignator(String(text[swiftRange]))
-                if !normalized.isEmpty {
-                    tokens.append(ClearanceToken(kind: .runway, value: normalized))
+        for match in atcRunwayRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 3 {
+            if let designatorRange = Range(match.range(at: 2), in: text) {
+                let designator = normalizeRunwayDesignator(String(text[designatorRange]))
+                guard !designator.isEmpty else { continue }
+                let actionRaw = Range(match.range(at: 1), in: text).map { String(text[$0]) }
+                if let action = normalizeRunwayAction(actionRaw) {
+                    tokens.append(ClearanceToken(kind: .runway, value: "\(action):\(designator)"))
+                } else {
+                    tokens.append(ClearanceToken(kind: .runway, value: designator))
                 }
             }
         }
@@ -322,14 +341,24 @@ nonisolated struct RadioScoreCalculator: Sendable {
         switch token.kind {
         case .runway:
             let replyRange = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
-            let replyRunways = pilotRunwayRegex.matches(in: normalizedReply, options: [], range: replyRange).compactMap { match -> String? in
-                guard match.numberOfRanges >= 2,
-                      let r = Range(match.range(at: 1), in: normalizedReply) else {
+            let replyRunways = pilotRunwayRegex.matches(in: normalizedReply, options: [], range: replyRange).compactMap { match -> (action: String?, designator: String)? in
+                guard match.numberOfRanges >= 3,
+                      let r = Range(match.range(at: 2), in: normalizedReply) else {
                     return nil
                 }
-                return normalizeRunwayDesignator(String(normalizedReply[r]))
+                let actionRaw = Range(match.range(at: 1), in: normalizedReply).map { String(normalizedReply[$0]) }
+                return (
+                    action: normalizeRunwayAction(actionRaw),
+                    designator: normalizeRunwayDesignator(String(normalizedReply[r]))
+                )
             }
-            return replyRunways.contains(token.value)
+            let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                let expectedAction = parts[0]
+                let expectedDesignator = parts[1]
+                return replyRunways.contains { $0.action == expectedAction && $0.designator == expectedDesignator }
+            }
+            return replyRunways.contains { $0.designator == token.value && $0.action == nil }
         case .heading:
             let mentions = extractPilotHeadingMentions(from: normalizedReply)
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)

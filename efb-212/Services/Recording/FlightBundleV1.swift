@@ -514,19 +514,36 @@ nonisolated struct FlightBundleReader: Sendable {
         guard !loaded.chunks.isEmpty else {
             throw FlightBundleError.noAudioChunks(loaded.manifest.sessionID)
         }
+        _ = try stitchWAVFiles(
+            loaded.chunks.map(\.fileURL),
+            audioProtocol: loaded.audioProtocol,
+            destinationURL: destinationURL
+        )
+        return loaded.totalAudioDurationSeconds
+    }
+
+    static func stitchWAVFiles(
+        _ chunkURLs: [URL],
+        audioProtocol: BundleProtocolV1,
+        destinationURL: URL
+    ) throws -> TimeInterval {
+        guard !chunkURLs.isEmpty else {
+            throw FlightBundleError.noAudioChunks(destinationURL.lastPathComponent)
+        }
 
         let fm = FileManager.default
         try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tempURL = destinationURL
             .deletingLastPathComponent()
             .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempURL) }
 
         // Write placeholder 44-byte WAV header first
         let placeholderHeader = makeWAVHeader(
             dataByteCount: 0,
-            sampleRate: loaded.audioProtocol.rate,
-            channels: loaded.audioProtocol.channels,
-            bitsPerSample: loaded.audioProtocol.sampwidth * 8
+            sampleRate: audioProtocol.rate,
+            channels: audioProtocol.channels,
+            bitsPerSample: audioProtocol.sampwidth * 8
         )
         try placeholderHeader.write(to: tempURL)
 
@@ -535,15 +552,15 @@ nonisolated struct FlightBundleReader: Sendable {
         try outHandle.seekToEnd()
 
         var totalPCMBytes: UInt32 = 0
-        for chunk in loaded.chunks {
-            let inHandle = try FileHandle(forReadingFrom: chunk.fileURL)
+        for chunkURL in chunkURLs {
+            let inHandle = try FileHandle(forReadingFrom: chunkURL)
             defer { try? inHandle.close() }
 
             let headerData = try inHandle.read(upToCount: 44) ?? Data()
             guard headerData.count == 44,
                   String(data: headerData.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
                   String(data: headerData.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
-                throw FlightBundleError.invalidWAVHeader(chunk.fileName)
+                throw FlightBundleError.invalidWAVHeader(chunkURL.lastPathComponent)
             }
 
             // Stream remaining PCM bytes in 64 KB blocks
@@ -559,9 +576,9 @@ nonisolated struct FlightBundleReader: Sendable {
         try outHandle.seek(toOffset: 0)
         let finalHeader = makeWAVHeader(
             dataByteCount: totalPCMBytes,
-            sampleRate: loaded.audioProtocol.rate,
-            channels: loaded.audioProtocol.channels,
-            bitsPerSample: loaded.audioProtocol.sampwidth * 8
+            sampleRate: audioProtocol.rate,
+            channels: audioProtocol.channels,
+            bitsPerSample: audioProtocol.sampwidth * 8
         )
         try outHandle.write(contentsOf: finalHeader)
         try outHandle.synchronize()
@@ -573,7 +590,8 @@ nonisolated struct FlightBundleReader: Sendable {
             try fm.moveItem(at: tempURL, to: destinationURL)
         }
 
-        return loaded.totalAudioDurationSeconds
+        let bytesPerSecond = Double(max(1, audioProtocol.rate * audioProtocol.channels * audioProtocol.sampwidth))
+        return Double(totalPCMBytes) / bytesPerSecond
     }
 
     static func makeWAVHeader(
