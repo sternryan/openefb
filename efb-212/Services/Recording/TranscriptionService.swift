@@ -954,8 +954,7 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         return built
     }
 
-    /// Sequentially transcribe all sealed WAV chunks in a Capture Bundle v1, map chunk offsets
-    /// onto flight timeline timestamps and phases, and optionally persist segments to GRDB.
+    /// Stage, seal-check, and SHA-256-verify a Capture Bundle v1, then sequentially transcribe all chunks.
     @discardableResult
     func transcribeBundle(
         _ bundle: LoadedFlightBundle,
@@ -965,6 +964,30 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         persist: Bool = true,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [TranscriptSegmentRecord] {
+        try Task.checkCancellation()
+        let staged = try FlightBundleReader.stageVerifiedBundle(bundle)
+        defer { staged.cleanup() }
+        return try await transcribeVerifiedBundle(
+            staged,
+            phaseMarkers: phaseMarkers,
+            locale: locale,
+            chunkTranscriber: chunkTranscriber,
+            persist: persist,
+            onProgress: onProgress
+        )
+    }
+
+    /// Transcribe an already staged and SHA-256-verified Capture Bundle v1.
+    @discardableResult
+    func transcribeVerifiedBundle(
+        _ staged: StagedVerifiedBundle,
+        phaseMarkers: [PhaseMarkerRecord] = [],
+        locale: Locale = Locale(identifier: "en-US"),
+        chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
+        persist: Bool = true,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> [TranscriptSegmentRecord] {
+        let bundle = staged.bundle
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
         let flightID = bundle.manifest.flightID
         let flightStart = BundleFormatting.parseUTC(bundle.manifest.startedAtUTC) ?? Date()

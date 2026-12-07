@@ -7,6 +7,7 @@
 //
 
 import CryptoKit
+import Darwin
 import Foundation
 import os
 
@@ -116,6 +117,20 @@ nonisolated struct LoadedFlightBundle: Sendable {
     let files: [BundleFileEntry]
     let totalAudioDurationSeconds: TimeInterval
     let totalBytes: Int64
+}
+
+nonisolated struct StagedVerifiedBundle: Sendable {
+    let bundle: LoadedFlightBundle
+    let stagingRootURL: URL
+
+    fileprivate init(bundle: LoadedFlightBundle, stagingRootURL: URL) {
+        self.bundle = bundle
+        self.stagingRootURL = stagingRootURL
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: stagingRootURL)
+    }
 }
 
 nonisolated enum FlightBundleError: LocalizedError, Sendable, Equatable {
@@ -506,6 +521,110 @@ nonisolated struct FlightBundleReader: Sendable {
             totalAudioDurationSeconds: totalDuration,
             totalBytes: totalBytes
         )
+    }
+
+    /// Copy all verified chunks from a sealed bundle into isolated regular temporary files,
+    /// verifying each newly written regular file's SHA-256 digest before returning them.
+    static func stageVerifiedBundle(_ bundle: LoadedFlightBundle) throws -> StagedVerifiedBundle {
+        guard bundle.manifest.sealed else {
+            throw FlightBundleError.invalidManifest("Bundle \(bundle.manifest.flightID) is not sealed.")
+        }
+        guard !bundle.chunks.isEmpty else {
+            throw FlightBundleError.noAudioChunks(bundle.manifest.sessionID)
+        }
+
+        let fm = FileManager.default
+        let stagingRootURL = fm.temporaryDirectory.appendingPathComponent("openefb-staged-\(UUID().uuidString)", isDirectory: true)
+        let stagedDir = stagingRootURL.appendingPathComponent("staged", isDirectory: true)
+        try fm.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+
+        do {
+            var seenNames = Set<String>()
+            var stagedChunks: [VerifiedChunkInfo] = []
+            for chunk in bundle.chunks.sorted(by: { $0.fileName < $1.fileName }) {
+                let name = chunk.fileName
+                guard !name.isEmpty,
+                      !name.contains("/"),
+                      !name.contains("\\"),
+                      name != ".",
+                      name != "..",
+                      seenNames.insert(name).inserted else {
+                    throw FlightBundleError.invalidManifest("Invalid or duplicate chunk filename '\(name)'.")
+                }
+
+                let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
+                guard !expectedSHA.isEmpty else {
+                    throw FlightBundleError.invalidManifest("Missing SHA-256 digest for chunk \(name).")
+                }
+
+                let resolvedSource = chunk.fileURL.resolvingSymlinksInPath()
+                let sourceValues = try resolvedSource.resourceValues(forKeys: [.isRegularFileKey])
+                guard sourceValues.isRegularFile == true else {
+                    throw FlightBundleError.invalidManifest("Chunk \(name) does not resolve to a regular file.")
+                }
+
+                let reader = try FileHandle(forReadingFrom: resolvedSource)
+                defer { try? reader.close() }
+
+                let stagedURL = stagedDir.appendingPathComponent(name)
+                let fd = stagedURL.path.withCString { cPath in
+                    Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+                }
+                guard fd >= 0 else {
+                    throw FlightBundleError.invalidManifest("Failed to create regular staged chunk \(name) (errno \(errno)).")
+                }
+
+                let writer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                var hasher = SHA256()
+                while true {
+                    let block = try reader.read(upToCount: 65_536) ?? Data()
+                    if block.isEmpty { break }
+                    try writer.write(contentsOf: block)
+                    hasher.update(data: block)
+                }
+                try writer.close()
+
+                let stagedValues = try stagedURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard stagedValues.isRegularFile == true, stagedValues.isSymbolicLink != true else {
+                    throw FlightBundleError.invalidManifest("Staged chunk \(name) is not a regular non-symlink file.")
+                }
+
+                let digest = hasher.finalize()
+                let actualSHA = digest.map { String(format: "%02x", $0) }.joined()
+                guard actualSHA == expectedSHA else {
+                    throw FlightBundleError.checksumMismatch(fileName: name, expected: expectedSHA, actual: actualSHA)
+                }
+
+                stagedChunks.append(
+                    VerifiedChunkInfo(
+                        fileName: name,
+                        fileURL: stagedURL,
+                        receipt: chunk.receipt,
+                        frames: chunk.frames,
+                        bytes: chunk.bytes,
+                        sha256: expectedSHA,
+                        receiptVerified: chunk.receiptVerified
+                    )
+                )
+            }
+
+            let stagedBundle = LoadedFlightBundle(
+                directoryURL: bundle.directoryURL,
+                manifest: bundle.manifest,
+                audioProtocol: bundle.audioProtocol,
+                chunks: stagedChunks,
+                trackPoints: bundle.trackPoints,
+                phaseMarkers: bundle.phaseMarkers,
+                events: bundle.events,
+                files: bundle.files,
+                totalAudioDurationSeconds: bundle.totalAudioDurationSeconds,
+                totalBytes: bundle.totalBytes
+            )
+            return StagedVerifiedBundle(bundle: stagedBundle, stagingRootURL: stagingRootURL)
+        } catch {
+            try? fm.removeItem(at: stagingRootURL)
+            throw error
+        }
     }
 
     /// Stitch all verified WAV chunks in a bundle sequentially into one playable 16 kHz mono WAV file.

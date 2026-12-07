@@ -330,6 +330,12 @@ final class RecordingDatabase: @unchecked Sendable {
                 )
                 """)
             try db.execute(sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_radio_scores_flight_pipeline ON radio_scores(flightID, pipelineID)")
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS flight_transcript_revisions (
+                    flightID TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL DEFAULT 0
+                )
+                """)
         }
         try migrator.migrate(dbPool)
     }
@@ -355,6 +361,31 @@ final class RecordingDatabase: @unchecked Sendable {
 
     // MARK: - Transcript Segment CRUD
 
+    private nonisolated static func currentTranscriptRevision(in db: Database, flightID: UUID) throws -> Int64 {
+        try Int64.fetchOne(
+            db,
+            sql: "SELECT revision FROM flight_transcript_revisions WHERE flightID = ?",
+            arguments: [flightID]
+        ) ?? 0
+    }
+
+    private nonisolated static func bumpTranscriptRevision(in db: Database, flightID: UUID) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO flight_transcript_revisions (flightID, revision) VALUES (?, 1)
+                ON CONFLICT(flightID) DO UPDATE SET revision = revision + 1
+                """,
+            arguments: [flightID]
+        )
+    }
+
+    /// Current monotonic speech transcript revision for optimistic concurrency checks across post-flight runs.
+    nonisolated func transcriptRevision(forFlight flightID: UUID) throws -> Int64 {
+        try dbPool.read { db in
+            try Self.currentTranscriptRevision(in: db, flightID: flightID)
+        }
+    }
+
     /// Insert a single transcript segment (only isFinal segments) and invalidate derived radio scores
     /// whenever speech content changes (recorded interruption markers are excluded from scoring).
     nonisolated func insertTranscript(_ segment: TranscriptSegmentRecord) throws {
@@ -365,6 +396,7 @@ final class RecordingDatabase: @unchecked Sendable {
                     sql: "DELETE FROM radio_scores WHERE flightID = ?",
                     arguments: [segment.flightID]
                 )
+                try Self.bumpTranscriptRevision(in: db, flightID: segment.flightID)
             }
         }
     }
@@ -394,6 +426,7 @@ final class RecordingDatabase: @unchecked Sendable {
             for seg in segments where !seg.text.hasPrefix("[INTERRUPTION:") {
                 try seg.insert(db)
             }
+            try Self.bumpTranscriptRevision(in: db, flightID: flightID)
         }
     }
 
@@ -404,7 +437,8 @@ final class RecordingDatabase: @unchecked Sendable {
     nonisolated func savePostFlightAnalysis(
         flightID: UUID,
         segments: [TranscriptSegmentRecord],
-        radioScore: RadioScoreRecord
+        radioScore: RadioScoreRecord,
+        expectedTranscriptRevision: Int64? = nil
     ) throws {
         for seg in segments where seg.flightID != flightID {
             throw RecordingDatabaseError.flightIDMismatch(
@@ -421,6 +455,16 @@ final class RecordingDatabase: @unchecked Sendable {
             )
         }
         try dbPool.write { db in
+            if let expectedTranscriptRevision {
+                let actual = try Self.currentTranscriptRevision(in: db, flightID: flightID)
+                guard actual == expectedTranscriptRevision else {
+                    throw RecordingDatabaseError.staleTranscriptRevision(
+                        flightID: flightID,
+                        expected: expectedTranscriptRevision,
+                        actual: actual
+                    )
+                }
+            }
             try db.execute(
                 sql: "DELETE FROM transcript_segments WHERE flightID = ? AND substr(text, 1, 14) != '[INTERRUPTION:'",
                 arguments: [flightID]
@@ -433,6 +477,7 @@ final class RecordingDatabase: @unchecked Sendable {
                 arguments: [flightID]
             )
             try radioScore.insert(db)
+            try Self.bumpTranscriptRevision(in: db, flightID: flightID)
         }
     }
 
@@ -583,11 +628,14 @@ final class RecordingDatabase: @unchecked Sendable {
 
     nonisolated enum RecordingDatabaseError: LocalizedError, Sendable, Equatable {
         case flightIDMismatch(expected: UUID, actual: UUID, table: String)
+        case staleTranscriptRevision(flightID: UUID, expected: Int64, actual: Int64)
 
         var errorDescription: String? {
             switch self {
             case .flightIDMismatch(let expected, let actual, let table):
                 return "Refused to write \(table) row for flight \(actual) into flight \(expected)."
+            case .staleTranscriptRevision(let flightID, let expected, let actual):
+                return "Refused stale post-flight analysis commit for flight \(flightID): expected transcript revision \(expected), actual \(actual)."
             }
         }
     }
@@ -636,6 +684,7 @@ final class RecordingDatabase: @unchecked Sendable {
             try db.execute(sql: "DELETE FROM phase_markers WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM bundle_events WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM radio_scores WHERE flightID = ?", arguments: [flightID])
+            try db.execute(sql: "DELETE FROM flight_transcript_revisions WHERE flightID = ?", arguments: [flightID])
         }
     }
 }

@@ -224,8 +224,11 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
+        try Task.checkCancellation()
+        try commitCriticalSection?(flightID) {}
         switch locateSealedBundle(
             forFlightID: flightID,
             bundlesDirectory: bundlesDirectory,
@@ -241,6 +244,7 @@ nonisolated enum PostFlightPipeline {
                 chunkTranscriber: chunkTranscriber,
                 diarizer: diarizer,
                 noisePreprocessor: noisePreprocessor,
+                commitCriticalSection: commitCriticalSection,
                 onProgress: onProgress
             )
         case .verificationFailed(_, let reason):
@@ -261,6 +265,7 @@ nonisolated enum PostFlightPipeline {
                 chunkTranscriber: chunkTranscriber,
                 diarizer: diarizer,
                 noisePreprocessor: noisePreprocessor,
+                commitCriticalSection: commitCriticalSection,
                 onProgress: onProgress
             )
         }
@@ -279,74 +284,36 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
-        guard !bundle.chunks.isEmpty else {
-            throw PostFlightPipelineError.bundleVerificationFailed("Bundle contains no verified audio chunks.")
+        let flightID = bundle.manifest.flightID
+        try commitCriticalSection?(flightID) {}
+        let expectedTranscriptRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+
+        let staged: StagedVerifiedBundle
+        do {
+            staged = try FlightBundleReader.stageVerifiedBundle(bundle)
+        } catch {
+            throw PostFlightPipelineError.bundleVerificationFailed(error.localizedDescription)
         }
+        defer { staged.cleanup() }
+
+        let stagedBundle = staged.bundle
+        let stagedChunks = stagedBundle.chunks
 
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-postflight-\(UUID().uuidString)", isDirectory: true)
-        let stagedDir = tempDir.appendingPathComponent("staged", isDirectory: true)
-        try fm.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
-        var stagedChunks: [VerifiedChunkInfo] = []
-        for chunk in bundle.chunks.sorted(by: { $0.fileName < $1.fileName }) {
-            let stagedURL = stagedDir.appendingPathComponent(chunk.fileName)
-            let expectedSHA = (chunk.receipt?.sha256 ?? chunk.sha256).lowercased()
-            guard !expectedSHA.isEmpty else {
-                throw PostFlightPipelineError.bundleVerificationFailed("Missing SHA-256 digest for chunk \(chunk.fileName).")
-            }
-            do {
-                try fm.copyItem(at: chunk.fileURL, to: stagedURL)
-                let actualSHA = try BundleFormatting.sha256Hex(fileURL: stagedURL).lowercased()
-                guard actualSHA == expectedSHA else {
-                    throw PostFlightPipelineError.bundleVerificationFailed(
-                        "SHA-256 mismatch staging \(chunk.fileName): expected \(expectedSHA), got \(actualSHA)."
-                    )
-                }
-            } catch let error as PostFlightPipelineError {
-                throw error
-            } catch {
-                throw PostFlightPipelineError.bundleVerificationFailed(
-                    "Failed to stage verified chunk \(chunk.fileName): \(error.localizedDescription)"
-                )
-            }
-            stagedChunks.append(
-                VerifiedChunkInfo(
-                    fileName: chunk.fileName,
-                    fileURL: stagedURL,
-                    receipt: chunk.receipt,
-                    frames: chunk.frames,
-                    bytes: chunk.bytes,
-                    sha256: expectedSHA,
-                    receiptVerified: chunk.receiptVerified
-                )
-            )
-        }
-
-        let stagedBundle = LoadedFlightBundle(
-            directoryURL: bundle.directoryURL,
-            manifest: bundle.manifest,
-            audioProtocol: bundle.audioProtocol,
-            chunks: stagedChunks,
-            trackPoints: bundle.trackPoints,
-            phaseMarkers: bundle.phaseMarkers,
-            events: bundle.events,
-            files: bundle.files,
-            totalAudioDurationSeconds: bundle.totalAudioDurationSeconds,
-            totalBytes: bundle.totalBytes
-        )
-
-        let flightID = stagedBundle.manifest.flightID
         let dbMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let phaseMarkers = dbMarkers.isEmpty ? stagedBundle.phaseMarkers : dbMarkers
 
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
-        let rawSegments = try await transcriptionService.transcribeBundle(
-            stagedBundle,
+        let rawSegments = try await transcriptionService.transcribeVerifiedBundle(
+            staged,
             phaseMarkers: phaseMarkers,
             locale: locale,
             chunkTranscriber: chunkTranscriber,
@@ -371,12 +338,14 @@ nonisolated enum PostFlightPipeline {
             flightID: flightID,
             audioURL: workingAudioURL,
             rawSegments: rawSegments,
+            expectedTranscriptRevision: expectedTranscriptRevision,
             ownAircraftTail: ownAircraftTail ?? bundle.manifest.aircraftTail,
             pipelineID: pipelineID,
             recordingDB: recordingDB,
             tempDir: tempDir,
             diarizer: diarizer,
             noisePreprocessor: noisePreprocessor,
+            commitCriticalSection: commitCriticalSection,
             onProgress: onProgress
         )
     }
@@ -394,8 +363,13 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> PostFlightPipelineResult {
+        try Task.checkCancellation()
+        try commitCriticalSection?(flightID) {}
+        let expectedTranscriptRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
         let rawSegments = try await transcriptionService.transcribeAudioFile(
@@ -418,12 +392,14 @@ nonisolated enum PostFlightPipeline {
             flightID: flightID,
             audioURL: audioURL,
             rawSegments: rawSegments,
+            expectedTranscriptRevision: expectedTranscriptRevision,
             ownAircraftTail: ownAircraftTail,
             pipelineID: pipelineID,
             recordingDB: recordingDB,
             tempDir: tempDir,
             diarizer: diarizer,
             noisePreprocessor: noisePreprocessor,
+            commitCriticalSection: commitCriticalSection,
             onProgress: onProgress
         )
     }
@@ -432,12 +408,14 @@ nonisolated enum PostFlightPipeline {
         flightID: UUID,
         audioURL: URL,
         rawSegments: [TranscriptSegmentRecord],
+        expectedTranscriptRevision: Int64,
         ownAircraftTail: String?,
         pipelineID: String,
         recordingDB: RecordingDatabase,
         tempDir: URL,
         diarizer: (any DiarizationProvider)?,
         noisePreprocessor: NoisePreprocessor?,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)?,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> PostFlightPipelineResult {
         try Task.checkCancellation()
@@ -494,11 +472,19 @@ nonisolated enum PostFlightPipeline {
         )
 
         try Task.checkCancellation()
-        try recordingDB.savePostFlightAnalysis(
-            flightID: flightID,
-            segments: labeledSegments,
-            radioScore: scoreRecord
-        )
+        let commit: () throws -> Void = {
+            try recordingDB.savePostFlightAnalysis(
+                flightID: flightID,
+                segments: labeledSegments,
+                radioScore: scoreRecord,
+                expectedTranscriptRevision: expectedTranscriptRevision
+            )
+        }
+        if let commitCriticalSection {
+            try commitCriticalSection(flightID, commit)
+        } else {
+            try commit()
+        }
         onProgress?(1.0)
 
         return PostFlightPipelineResult(

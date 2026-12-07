@@ -49,11 +49,52 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }()
 
     private static let atcRunwayRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\b(?:(hold\\s+short(?:\\s+of)?|cross|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))\\s+)?runway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+        try! NSRegularExpression(
+            pattern: "\\b(?:(hold\\s+short(?:\\s+of)?|cross|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))(?:\\s*,\\s*|\\s+)runway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)|runway\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)(?:(?:\\s*,\\s*(?:wind\\b[^,.;]*,\\s*)?|\\s+)(cleared\\s+(?:for\\s+takeoff|to\\s+land)|line\\s+up\\s+and\\s+wait|hold\\s+short|cross)\\b(?!\\s+(?:of\\s+)?(?:runway|rwy)\\s+\\d))?)",
+            options: [.caseInsensitive]
+        )
     }()
 
     private static let pilotRunwayRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\b(?:(hold(?:ing)?\\s+short(?:\\s+of)?|cross(?:ing)?|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))\\s+(?:(?:runway|rwy)\\s+)?|(?:runway|rwy)\\s+)(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)", options: [.caseInsensitive])
+        try! NSRegularExpression(
+            pattern: "\\b(?:(hold(?:ing)?\\s+short(?:\\s+of)?|cross(?:ing)?|line\\s+up\\s+and\\s+wait|cleared\\s+(?:for\\s+takeoff|to\\s+land))(?:\\s*,\\s*(?:runway|rwy)\\s+|\\s+(?:(?:runway|rwy)\\s+)?)(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)|(?:runway|rwy)\\s+(\\d{1,2}(?:[lcr]|\\s+(?:left|right|center|centre))?)(?![0-9a-z]|\\.\\d)(?:(?:\\s*,\\s*(?:wind\\b[^,.;]*,\\s*)?|\\s+)(cleared\\s+(?:for\\s+takeoff|to\\s+land)|line\\s+up\\s+and\\s+wait|hold(?:ing)?\\s+short|cross(?:ing)?)\\b(?!\\s+(?:of\\s+)?(?:runway|rwy)\\s+\\d))?)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let refusalPhraseRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:unable|cannot|can't|not\\s+able|negative|refuse|refusing|do\\s+not|don't|will\\s+not|won't)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let bareRefusalOpenerRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*(?:(?:roger|wilco)\\s+)?(?:unable|negative|cannot|can't|not\\s+able)\\s*$",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let commaTrailingRefusalRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*,\\s*(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can't)\\s*(?:$|[.;!?]|,)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let inlineTrailingRefusalRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s+(?:is\\s+)?(?:unable|negative|not\\s+able|cannot|can't)\\s*(?:$|[,.;!?])",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let clauseBridgeOnlyRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "^\\s*(?:to|on|for|of|at)?\\s*$",
+            options: [.caseInsensitive]
+        )
     }()
 
     static func normalizeRunwayAction(_ raw: String?) -> String? {
@@ -100,17 +141,101 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return collapsed
     }
 
-    private static func extractPilotHeadingMentions(from normalizedReply: String) -> [(direction: String?, heading: String)] {
+    private static func extractRunwayMentions(
+        from text: String,
+        regex: NSRegularExpression
+    ) -> [(action: String?, designator: String, range: Range<String.Index>)] {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, options: [], range: range).compactMap { match in
+            guard let fullRange = Range(match.range, in: text) else { return nil }
+            if match.numberOfRanges > 2,
+               let designatorRange = Range(match.range(at: 2), in: text) {
+                let designator = normalizeRunwayDesignator(String(text[designatorRange]))
+                guard !designator.isEmpty else { return nil }
+                let actionRaw = Range(match.range(at: 1), in: text).map { String(text[$0]) }
+                return (action: normalizeRunwayAction(actionRaw), designator: designator, range: fullRange)
+            }
+            if match.numberOfRanges > 3,
+               let designatorRange = Range(match.range(at: 3), in: text) {
+                let designator = normalizeRunwayDesignator(String(text[designatorRange]))
+                guard !designator.isEmpty else { return nil }
+                let actionRaw = (match.numberOfRanges > 4 ? Range(match.range(at: 4), in: text) : nil).map { String(text[$0]) }
+                return (action: normalizeRunwayAction(actionRaw), designator: designator, range: fullRange)
+            }
+            return nil
+        }
+    }
+
+    private static func extractPilotHeadingMentions(
+        from normalizedReply: String
+    ) -> [(direction: String?, heading: String, range: Range<String.Index>)] {
         let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
         return pilotHeadingRegex.matches(in: normalizedReply, options: [], range: range).compactMap { match in
             guard match.numberOfRanges >= 4,
+                  let fullRange = Range(match.range, in: normalizedReply),
                   let hdgRange = Range(match.range(at: 3), in: normalizedReply) else {
                 return nil
             }
             let dir1 = Range(match.range(at: 1), in: normalizedReply).map { String(normalizedReply[$0]).lowercased() }
             let dir2 = Range(match.range(at: 2), in: normalizedReply).map { String(normalizedReply[$0]).lowercased() }
-            return (direction: dir1 ?? dir2, heading: String(normalizedReply[hdgRange]))
+            return (direction: dir1 ?? dir2, heading: String(normalizedReply[hdgRange]), range: fullRange)
         }
+    }
+
+    private static func isMatchRefused(in text: String, matchRange: Range<String.Index>) -> Bool {
+        let prefix = text[..<matchRange.lowerBound]
+        let sentencePrefix: Substring
+        if let delimIdx = prefix.lastIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+            sentencePrefix = prefix[prefix.index(after: delimIdx)...]
+        } else {
+            sentencePrefix = prefix
+        }
+
+        let localClausePrefix: Substring
+        if let commaIdx = sentencePrefix.lastIndex(of: ",") {
+            localClausePrefix = sentencePrefix[sentencePrefix.index(after: commaIdx)...]
+        } else {
+            localClausePrefix = sentencePrefix
+        }
+
+        let localStr = String(localClausePrefix)
+        let localRange = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
+        if refusalPhraseRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
+            return true
+        }
+
+        if let lastComma = sentencePrefix.lastIndex(of: ","),
+           clauseBridgeOnlyRegex.firstMatch(in: localStr, options: [], range: localRange) != nil {
+            let beforeComma = sentencePrefix[..<lastComma]
+            let prevClause: Substring
+            if let prevComma = beforeComma.lastIndex(of: ",") {
+                prevClause = beforeComma[beforeComma.index(after: prevComma)...]
+            } else {
+                prevClause = beforeComma
+            }
+            let prevStr = String(prevClause)
+            let prevRange = NSRange(prevStr.startIndex..<prevStr.endIndex, in: prevStr)
+            if bareRefusalOpenerRegex.firstMatch(in: prevStr, options: [], range: prevRange) != nil {
+                return true
+            }
+        }
+
+        let suffix = text[matchRange.upperBound...]
+        let clauseSuffix: Substring
+        if let delimIdx = suffix.firstIndex(where: { $0 == "." || $0 == ";" || $0 == "!" || $0 == "?" }) {
+            clauseSuffix = suffix[..<delimIdx]
+        } else {
+            clauseSuffix = suffix
+        }
+        let suffixStr = String(clauseSuffix)
+        let suffixRange = NSRange(suffixStr.startIndex..<suffixStr.endIndex, in: suffixStr)
+        if commaTrailingRefusalRegex.firstMatch(in: suffixStr, options: [], range: suffixRange) != nil {
+            return true
+        }
+        if inlineTrailingRefusalRegex.firstMatch(in: suffixStr, options: [], range: suffixRange) != nil {
+            return true
+        }
+        return false
     }
 
     private static let decimalTokenRegex: NSRegularExpression = {
@@ -306,16 +431,11 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 }
             }
         }
-        for match in atcRunwayRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 3 {
-            if let designatorRange = Range(match.range(at: 2), in: text) {
-                let designator = normalizeRunwayDesignator(String(text[designatorRange]))
-                guard !designator.isEmpty else { continue }
-                let actionRaw = Range(match.range(at: 1), in: text).map { String(text[$0]) }
-                if let action = normalizeRunwayAction(actionRaw) {
-                    tokens.append(ClearanceToken(kind: .runway, value: "\(action):\(designator)"))
-                } else {
-                    tokens.append(ClearanceToken(kind: .runway, value: designator))
-                }
+        for mention in extractRunwayMentions(from: text, regex: atcRunwayRegex) {
+            if let action = mention.action {
+                tokens.append(ClearanceToken(kind: .runway, value: "\(action):\(mention.designator)"))
+            } else {
+                tokens.append(ClearanceToken(kind: .runway, value: mention.designator))
             }
         }
         for match in atcHeadingRegex.matches(in: text, options: [], range: range) where match.numberOfRanges >= 3 {
@@ -340,18 +460,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
         let pattern: String
         switch token.kind {
         case .runway:
-            let replyRange = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
-            let replyRunways = pilotRunwayRegex.matches(in: normalizedReply, options: [], range: replyRange).compactMap { match -> (action: String?, designator: String)? in
-                guard match.numberOfRanges >= 3,
-                      let r = Range(match.range(at: 2), in: normalizedReply) else {
-                    return nil
-                }
-                let actionRaw = Range(match.range(at: 1), in: normalizedReply).map { String(normalizedReply[$0]) }
-                return (
-                    action: normalizeRunwayAction(actionRaw),
-                    designator: normalizeRunwayDesignator(String(normalizedReply[r]))
-                )
-            }
+            let replyRunways = extractRunwayMentions(from: normalizedReply, regex: pilotRunwayRegex)
+                .filter { !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2 {
                 let expectedAction = parts[0]
@@ -361,6 +471,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             return replyRunways.contains { $0.designator == token.value && $0.action == nil }
         case .heading:
             let mentions = extractPilotHeadingMentions(from: normalizedReply)
+                .filter { !isMatchRefused(in: normalizedReply, matchRange: $0.range) }
             let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2 {
                 let expectedDir = parts[0]
@@ -372,7 +483,16 @@ nonisolated struct RadioScoreCalculator: Sendable {
             pattern = "\\b(?:squawk|squawking|transponder)\\s+\(escaped)(?![0-9a-z]|\\.\\d)"
         case .frequency:
             guard let expectedKHz = Int(token.value) else { return false }
-            return extractVHFComFrequenciesKHz(from: normalizedReply).contains(expectedKHz)
+            let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
+            return candidateFrequencyRegex.matches(in: normalizedReply, options: [], range: range).contains { match in
+                guard match.numberOfRanges >= 2,
+                      let fullRange = Range(match.range, in: normalizedReply),
+                      let tokRange = Range(match.range(at: 1), in: normalizedReply),
+                      let khz = parseVHFComFrequencyKHz(String(normalizedReply[tokRange])) else {
+                    return false
+                }
+                return khz == expectedKHz && !isMatchRefused(in: normalizedReply, matchRange: fullRange)
+            }
         case .altitude:
             if token.value.hasPrefix("flight level ") {
                 let digits = String(token.value.dropFirst("flight level ".count))
@@ -386,7 +506,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
             return false
         }
         let range = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
-        return regex.firstMatch(in: normalizedReply, options: [], range: range) != nil
+        return regex.matches(in: normalizedReply, options: [], range: range).contains { match in
+            guard let matchRange = Range(match.range, in: normalizedReply) else { return false }
+            return !isMatchRefused(in: normalizedReply, matchRange: matchRange)
+        }
     }
 
     func calculateReadbackAccuracy(segments: [TranscriptSegmentRecord]) -> Double? {

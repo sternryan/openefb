@@ -20,6 +20,7 @@ struct FlightDetailView: View {
     @State private var analysisProgress: Double = 0
     @State private var analysisStatusNote: String?
     @State private var analysisError: String?
+    @State private var analysisTask: Task<Void, Never>?
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -64,7 +65,19 @@ struct FlightDetailView: View {
                 debriefEngine.prewarm()
             }
         }
+        .onChange(of: appState.isFlightQuarantined(flightRecord.id)) { _, isQuarantined in
+            if isQuarantined {
+                let wasRunning = isRunningAnalysis
+                analysisTask?.cancel()
+                analysisTask = nil
+                if wasRunning {
+                    analysisError = "Analysis cancelled because recovery quarantine became active."
+                }
+            }
+        }
         .onDisappear {
+            analysisTask?.cancel()
+            analysisTask = nil
             debriefEngine.discard()
         }
     }
@@ -227,7 +240,8 @@ struct FlightDetailView: View {
             }
 
             Button {
-                Task { await runOnDevicePostFlightAnalysis() }
+                analysisTask?.cancel()
+                analysisTask = Task { await runOnDevicePostFlightAnalysis() }
             } label: {
                 Label(radioScore == nil ? "Run On-Device Analysis" : "Re-run On-Device Analysis", systemImage: "cpu")
                     .frame(maxWidth: .infinity)
@@ -274,7 +288,10 @@ struct FlightDetailView: View {
         analysisProgress = 0
         analysisError = nil
         analysisStatusNote = nil
-        defer { isRunningAnalysis = false }
+        defer {
+            isRunningAnalysis = false
+            analysisTask = nil
+        }
 
         do {
             let trustedAudio = ReplayViewModel.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL)
@@ -284,11 +301,18 @@ struct FlightDetailView: View {
                 fallbackAudioURL: trustedAudio,
                 ownAircraftTail: flightRecord.aircraftProfileID,
                 recordingDB: db,
+                commitCriticalSection: appState.makeQuarantineCriticalSection(),
                 onProgress: { frac in
                     Task { @MainActor in analysisProgress = frac }
                 }
             )
 
+            guard !Task.isCancelled && !appState.isFlightQuarantined(flightRecord.id) else {
+                if appState.isFlightQuarantined(flightRecord.id) {
+                    analysisError = "Analysis cancelled because recovery quarantine became active."
+                }
+                return
+            }
             flightRecord.transcriptSegmentCount = result.segments.count
             try? modelContext.save()
             radioScore = result.radioScoreRecord
@@ -296,6 +320,10 @@ struct FlightDetailView: View {
                 analysisStatusNote = "Completed using text-based speaker classification (no diarization model weights bundled)."
             } else {
                 analysisStatusNote = "Completed on-device analysis (\(result.segments.count) segments)."
+            }
+        } catch is CancellationError {
+            if appState.isFlightQuarantined(flightRecord.id) {
+                analysisError = "Analysis cancelled because recovery quarantine became active."
             }
         } catch {
             analysisError = error.localizedDescription
