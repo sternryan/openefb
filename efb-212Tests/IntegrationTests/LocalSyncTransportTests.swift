@@ -1029,7 +1029,31 @@ struct LocalSyncTransportTests {
             }
             #expect(!(try FileManager.default.contentsOfDirectory(atPath: importParent.path)).contains { $0.hasPrefix(".import-copy-") })
 
-            await #expect(throws: LocalSyncError.self) {
+            // Single-change cases with expectedFlightID == nil (verify sessionID, flightID, sealed independently)
+            let rewriteCopyManifest: @Sendable (URL, UUID?, String?, Bool?) throws -> Void = { copyURL, newFlightID, newSessionID, newSealed in
+                let manifestURL = copyURL.appendingPathComponent("manifest.json")
+                let orig = try JSONDecoder().decode(BundleManifestV1.self, from: Data(contentsOf: manifestURL))
+                let updated = BundleManifestV1(
+                    schemaVersion: orig.schemaVersion,
+                    flightID: newFlightID ?? orig.flightID,
+                    sessionID: newSessionID ?? orig.sessionID,
+                    source: orig.source,
+                    startedAtUTC: orig.startedAtUTC,
+                    endedAtUTC: orig.endedAtUTC,
+                    timeTrusted: orig.timeTrusted,
+                    hasGPS: orig.hasGPS,
+                    aircraftTail: orig.aircraftTail,
+                    sealed: newSealed ?? orig.sealed
+                )
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try enc.encode(updated).write(to: manifestURL, options: .atomic)
+                _ = try FlightBundleReader.read(bundleURL: copyURL, verifyChecksums: true)
+            }
+
+            let expectedGuardError = LocalSyncError.badRequest("Immutable import copy manifest identity or sealed state mismatch")
+            // 1) Vary sessionID only
+            await #expect(throws: expectedGuardError) {
                 _ = try await client.downloadBundleForImport(
                     sessionID: sessionID,
                     target: target,
@@ -1038,8 +1062,39 @@ struct LocalSyncTransportTests {
                     expectedFlightID: nil,
                     validateFlightAllowed: { _ in },
                     beforeFinalImportCopyRead: { copyURL in
-                        try FileManager.default.removeItem(at: copyURL)
-                        try FileManager.default.copyItem(at: bundleB, to: copyURL)
+                        try rewriteCopyManifest(copyURL, nil, otherSessionID, nil)
+                    }
+                )
+            }
+            #expect(!(try FileManager.default.contentsOfDirectory(atPath: importParent.path)).contains { $0.hasPrefix(".import-copy-") })
+
+            // 2) Vary flightID only
+            await #expect(throws: expectedGuardError) {
+                _ = try await client.downloadBundleForImport(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: importDest,
+                    expectedFlightID: nil,
+                    validateFlightAllowed: { _ in },
+                    beforeFinalImportCopyRead: { copyURL in
+                        try rewriteCopyManifest(copyURL, flightB, nil, nil)
+                    }
+                )
+            }
+            #expect(!(try FileManager.default.contentsOfDirectory(atPath: importParent.path)).contains { $0.hasPrefix(".import-copy-") })
+
+            // 3) Vary sealed flag only
+            await #expect(throws: expectedGuardError) {
+                _ = try await client.downloadBundleForImport(
+                    sessionID: sessionID,
+                    target: target,
+                    pin: pin,
+                    into: importDest,
+                    expectedFlightID: nil,
+                    validateFlightAllowed: { _ in },
+                    beforeFinalImportCopyRead: { copyURL in
+                        try rewriteCopyManifest(copyURL, nil, nil, false)
                     }
                 )
             }
