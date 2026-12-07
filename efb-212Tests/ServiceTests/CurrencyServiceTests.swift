@@ -54,9 +54,11 @@ struct CurrencyServiceTests {
     }
 
     @Test func flightReviewWarningWhenApproaching() {
-        // 23 months ago -> ~1 month remaining -> warning
-        let reviewDate = Calendar.current.date(byAdding: .month, value: -23, to: Date())!
-        let status = CurrencyService.flightReviewStatus(reviewDate: reviewDate)
+        // ~23 months + 5 days ago -> ~23-26 days remaining in any calendar month -> warning
+        let now = Date()
+        let twentyThreeMonthsAgo = Calendar.current.date(byAdding: .month, value: -23, to: now)!
+        let reviewDate = Calendar.current.date(byAdding: .day, value: -5, to: twentyThreeMonthsAgo)!
+        let status = CurrencyService.flightReviewStatus(reviewDate: reviewDate, now: now)
         #expect(status == .warning)
     }
 

@@ -197,6 +197,57 @@ nonisolated struct RadioScoreRecord: Codable, FetchableRecord, PersistableRecord
     }
 }
 
+// MARK: - A/B Comparison Run Record
+
+nonisolated struct ABComparisonRunRecord: Codable, FetchableRecord, PersistableRecord, Sendable, Equatable {
+    static let databaseTableName = "ab_comparison_runs"
+
+    let id: UUID
+    let flightID: UUID
+    let pipelineID: String          // "on_device" | "external_stt"
+    let providerLabel: String
+    let modelID: String
+    let segmentsJSON: String
+    let radioScoreJSON: String
+    let processingSeconds: Double
+    let usedDiarizationFallback: Bool
+    let createdAt: Date
+
+    nonisolated init(
+        id: UUID = UUID(),
+        flightID: UUID,
+        pipelineID: String,
+        providerLabel: String,
+        modelID: String,
+        segmentsJSON: String,
+        radioScoreJSON: String,
+        processingSeconds: Double,
+        usedDiarizationFallback: Bool,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.flightID = flightID
+        self.pipelineID = pipelineID
+        self.providerLabel = providerLabel
+        self.modelID = modelID
+        self.segmentsJSON = segmentsJSON
+        self.radioScoreJSON = radioScoreJSON
+        self.processingSeconds = processingSeconds
+        self.usedDiarizationFallback = usedDiarizationFallback
+        self.createdAt = createdAt
+    }
+
+    nonisolated func decodedSegments() -> [TranscriptSegmentRecord] {
+        guard let data = segmentsJSON.data(using: .utf8) else { return [] }
+        return (try? JSONDecoder().decode([TranscriptSegmentRecord].self, from: data)) ?? []
+    }
+
+    nonisolated func decodedRadioScore() -> RadioScoreSummary? {
+        guard let data = radioScoreJSON.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(RadioScoreSummary.self, from: data)
+    }
+}
+
 // MARK: - Recording Database
 
 final class RecordingDatabase: @unchecked Sendable {
@@ -336,6 +387,26 @@ final class RecordingDatabase: @unchecked Sendable {
                     revision INTEGER NOT NULL DEFAULT 0
                 )
                 """)
+        }
+
+        migrator.registerMigration("v5_ab_comparison_runs") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS ab_comparison_runs (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    pipelineID TEXT NOT NULL,
+                    providerLabel TEXT NOT NULL,
+                    modelID TEXT NOT NULL,
+                    segmentsJSON TEXT NOT NULL,
+                    radioScoreJSON TEXT NOT NULL,
+                    processingSeconds REAL NOT NULL,
+                    usedDiarizationFallback INTEGER NOT NULL DEFAULT 0,
+                    createdAt REAL NOT NULL
+                )
+                """)
+            try db.execute(
+                sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_ab_runs_flight_pipeline ON ab_comparison_runs(flightID, pipelineID)"
+            )
         }
         try migrator.migrate(dbPool)
     }
@@ -515,6 +586,36 @@ final class RecordingDatabase: @unchecked Sendable {
                 .filter(Column("flightID") == flightID)
                 .order(Column("createdAt").desc)
                 .fetchAll(db)
+        }
+    }
+
+    // MARK: - A/B Comparison Run CRUD (Non-Destructive)
+
+    nonisolated func saveABComparisonRun(_ record: ABComparisonRunRecord) throws {
+        try dbPool.write { db in
+            try Task.checkCancellation()
+            try db.execute(
+                sql: "DELETE FROM ab_comparison_runs WHERE flightID = ? AND pipelineID = ?",
+                arguments: [record.flightID, record.pipelineID]
+            )
+            try record.insert(db)
+        }
+    }
+
+    nonisolated func abComparisonRuns(forFlight flightID: UUID) throws -> [ABComparisonRunRecord] {
+        try dbPool.read { db in
+            try ABComparisonRunRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("pipelineID"))
+                .fetchAll(db)
+        }
+    }
+
+    nonisolated func abComparisonRun(forFlight flightID: UUID, pipelineID: String) throws -> ABComparisonRunRecord? {
+        try dbPool.read { db in
+            try ABComparisonRunRecord
+                .filter(Column("flightID") == flightID && Column("pipelineID") == pipelineID)
+                .fetchOne(db)
         }
     }
 
@@ -724,6 +825,7 @@ final class RecordingDatabase: @unchecked Sendable {
             try db.execute(sql: "DELETE FROM phase_markers WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM bundle_events WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM radio_scores WHERE flightID = ?", arguments: [flightID])
+            try db.execute(sql: "DELETE FROM ab_comparison_runs WHERE flightID = ?", arguments: [flightID])
             // Retain and bump the revision counter so pre-deletion stale jobs cannot recreate deleted flight data.
             try Self.bumpTranscriptRevision(in: db, flightID: flightID)
         }

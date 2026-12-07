@@ -226,6 +226,7 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        persist: Bool = true,
         expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -248,6 +249,7 @@ nonisolated enum PostFlightPipeline {
                 chunkTranscriber: chunkTranscriber,
                 diarizer: diarizer,
                 noisePreprocessor: noisePreprocessor,
+                persist: persist,
                 expectedTranscriptRevision: resolvedRevision,
                 commitCriticalSection: commitCriticalSection,
                 onProgress: onProgress
@@ -271,6 +273,7 @@ nonisolated enum PostFlightPipeline {
                 chunkTranscriber: chunkTranscriber,
                 diarizer: diarizer,
                 noisePreprocessor: noisePreprocessor,
+                persist: persist,
                 expectedTranscriptRevision: resolvedRevision,
                 commitCriticalSection: commitCriticalSection,
                 onProgress: onProgress
@@ -291,6 +294,7 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        persist: Bool = true,
         expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -353,6 +357,7 @@ nonisolated enum PostFlightPipeline {
             tempDir: tempDir,
             diarizer: diarizer,
             noisePreprocessor: noisePreprocessor,
+            persist: persist,
             commitCriticalSection: commitCriticalSection,
             onProgress: onProgress
         )
@@ -372,6 +377,7 @@ nonisolated enum PostFlightPipeline {
         chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
         diarizer: (any DiarizationProvider)? = nil,
         noisePreprocessor: NoisePreprocessor? = nil,
+        persist: Bool = true,
         expectedTranscriptRevision: Int64? = nil,
         commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -415,6 +421,7 @@ nonisolated enum PostFlightPipeline {
             tempDir: tempDir,
             diarizer: diarizer,
             noisePreprocessor: noisePreprocessor,
+            persist: persist,
             commitCriticalSection: commitCriticalSection,
             onProgress: onProgress
         )
@@ -431,6 +438,7 @@ nonisolated enum PostFlightPipeline {
         tempDir: URL,
         diarizer: (any DiarizationProvider)?,
         noisePreprocessor: NoisePreprocessor?,
+        persist: Bool,
         commitCriticalSection: @escaping @Sendable (UUID, () throws -> Void) throws -> Void,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> PostFlightPipelineResult {
@@ -489,16 +497,20 @@ nonisolated enum PostFlightPipeline {
 
         try Task.checkCancellation()
         var persistedSegmentCount = labeledSegments.count
-        let commit: () throws -> Void = {
-            try Task.checkCancellation()
-            persistedSegmentCount = try recordingDB.savePostFlightAnalysis(
-                flightID: flightID,
-                segments: labeledSegments,
-                radioScore: scoreRecord,
-                expectedTranscriptRevision: expectedTranscriptRevision
-            )
+        if persist {
+            let commit: () throws -> Void = {
+                try Task.checkCancellation()
+                persistedSegmentCount = try recordingDB.savePostFlightAnalysis(
+                    flightID: flightID,
+                    segments: labeledSegments,
+                    radioScore: scoreRecord,
+                    expectedTranscriptRevision: expectedTranscriptRevision
+                )
+            }
+            try commitCriticalSection(flightID, commit)
+        } else {
+            try commitCriticalSection(flightID) {}
         }
-        try commitCriticalSection(flightID, commit)
         onProgress?(1.0)
 
         return PostFlightPipelineResult(

@@ -21,6 +21,7 @@ struct FlightDetailView: View {
     @State private var analysisStatusNote: String?
     @State private var analysisError: String?
     @State private var analysisTask: Task<Void, Never>?
+    @State private var showingABComparison = false
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -266,6 +267,18 @@ struct FlightDetailView: View {
                     || appState.recordingStatus != .idle
                     || appState.isFlightQuarantined(flightRecord.id)
             )
+
+            Button {
+                showingABComparison = true
+            } label: {
+                Label("Compare Pipelines (A/B)", systemImage: "arrow.left.arrow.right")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(appState.recordingStatus != .idle || appState.isFlightQuarantined(flightRecord.id))
+            .sheet(isPresented: $showingABComparison) {
+                ABComparisonSheet(flightRecord: flightRecord)
+            }
         }
     }
 
