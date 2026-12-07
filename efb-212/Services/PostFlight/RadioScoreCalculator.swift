@@ -1044,10 +1044,23 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static let atcAltitudeRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:(climb|descend)\\s+(?:and\\s+)?maintain|maintain)\\s+((?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)",
+            pattern: "\\b(?:(climb|descend)\\s+(?:(?:and\\s+)?maintain|to)|maintain)\\s+((?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)",
             options: [.caseInsensitive]
         )
     }()
+
+    private static let passingAltitudePrefixRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:through|passing|leaving|vacating|out\\s+of|from)\\s+$",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static func isPassingOrDepartingAltitude(in text: String, matchRange: Range<String.Index>) -> Bool {
+        let prefix = String(text[..<matchRange.lowerBound])
+        let nsRange = NSRange(prefix.startIndex..<prefix.endIndex, in: prefix)
+        return passingAltitudePrefixRegex.firstMatch(in: prefix, options: [], range: nsRange) != nil
+    }
 
     private static func inferredLocalVerticalDirection(before matchStart: String.Index, in text: String) -> String? {
         let prefix = text[..<matchStart]
@@ -1103,12 +1116,60 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
     }
 
-    private func textBearingSegments(_ segments: [TranscriptSegmentRecord], role: SpeakerRole) -> [TranscriptSegmentRecord] {
-        scorableSegments(segments).filter { speaker(of: $0) == role }
+    static func isAddressedToOtherAircraft(_ text: String, ownAircraftTail: String?) -> Bool {
+        guard let ownAircraftTail, !ownAircraftTail.isEmpty else { return false }
+        let ownCallsigns = SpeakerMapper.extractNormalizedCallsigns(in: ownAircraftTail)
+        guard !ownCallsigns.isEmpty else { return false }
+        let segCallsigns = SpeakerMapper.extractNormalizedCallsigns(in: text)
+        guard !segCallsigns.isEmpty else { return false }
+        return !segCallsigns.contains { segCS in
+            ownCallsigns.contains { ownCS in SpeakerMapper.callsignsCompatible(ownCS, segCS) }
+        }
     }
 
-    func calculateBrevity(segments: [TranscriptSegmentRecord]) -> Double? {
-        let pilotSegments = textBearingSegments(segments, role: .pilot)
+    private func ownshipPilotSegments(
+        _ segments: [TranscriptSegmentRecord],
+        ownAircraftTail: String?
+    ) -> [TranscriptSegmentRecord] {
+        let usable = scorableSegments(segments)
+        var filtered: [TranscriptSegmentRecord] = []
+        var lastOtherATCEndTime: TimeInterval?
+
+        for seg in usable {
+            let role = speaker(of: seg)
+            switch role {
+            case .atc:
+                lastOtherATCEndTime = Self.isAddressedToOtherAircraft(seg.text, ownAircraftTail: ownAircraftTail)
+                    ? seg.audioEndTime
+                    : nil
+            case .pilot:
+                if Self.isAddressedToOtherAircraft(seg.text, ownAircraftTail: ownAircraftTail) {
+                    continue
+                }
+                if SpeakerMapper.extractNormalizedCallsigns(in: seg.text).isEmpty,
+                   let otherEnd = lastOtherATCEndTime {
+                    let gap = seg.audioStartTime - otherEnd
+                    if gap >= -0.5 && gap <= Self.readbackSearchWindowSeconds {
+                        lastOtherATCEndTime = nil
+                        continue
+                    }
+                }
+                lastOtherATCEndTime = nil
+                filtered.append(seg)
+            case .unknown, .copilot, .other:
+                if !Self.isAddressedToOtherAircraft(seg.text, ownAircraftTail: ownAircraftTail) {
+                    lastOtherATCEndTime = nil
+                }
+            }
+        }
+        return filtered
+    }
+
+    func calculateBrevity(
+        segments: [TranscriptSegmentRecord],
+        ownAircraftTail: String? = nil
+    ) -> Double? {
+        let pilotSegments = ownshipPilotSegments(segments, ownAircraftTail: ownAircraftTail)
         guard !pilotSegments.isEmpty else { return nil }
 
         var totalPenalty = 0.0
@@ -1134,7 +1195,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
         segments: [TranscriptSegmentRecord],
         ownAircraftTail: String? = nil
     ) -> Double? {
-        let pilotSegments = textBearingSegments(segments, role: .pilot)
+        let pilotSegments = ownshipPilotSegments(segments, ownAircraftTail: ownAircraftTail)
         guard !pilotSegments.isEmpty else { return nil }
 
         let normalizedTail = ownAircraftTail?
@@ -1490,7 +1551,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
             } else {
                 let escapedBase = NSRegularExpression.escapedPattern(for: baseValue)
                 let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*\(Self.nonAltitudeUnitPattern)\\b)"
-                altPattern = "(?:\\b(?:(climb|descend)(?:ing)?(?:\\s+(?:(?:and\\s+)?maintain(?:ing)?|to|through|for))?|maintain(?:ing)?|altitude|to|for|at|through)\\s+\(escapedBase)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escapedBase)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escapedBase)\(nonAltitudeUnitLookahead))"
+                altPattern = "(?:\\b(?:(climb|descend)(?:ing)?(?:\\s+(?:(?:and\\s+)?maintain(?:ing)?|to|for))?|maintain(?:ing)?|altitude|to|for|at)\\s+\(escapedBase)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escapedBase)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escapedBase)\(nonAltitudeUnitLookahead))"
             }
             guard let altRegex = try? NSRegularExpression(pattern: altPattern, options: [.caseInsensitive]) else {
                 return false
@@ -1514,7 +1575,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 }
             )
             return activeAltMatches.contains { item in
-                guard !isMatchRefused(in: normalizedReply, matchRange: item.range),
+                guard !Self.isPassingOrDepartingAltitude(in: normalizedReply, matchRange: item.range),
+                      !isMatchRefused(in: normalizedReply, matchRange: item.range),
                       !isRequestOrQuery(in: normalizedReply, matchRange: item.range) else {
                     return false
                 }
@@ -1547,7 +1609,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
         }
     }
 
-    func calculateReadbackAccuracy(segments: [TranscriptSegmentRecord]) -> Double? {
+    func calculateReadbackAccuracy(
+        segments: [TranscriptSegmentRecord],
+        ownAircraftTail: String? = nil
+    ) -> Double? {
         let usable = scorableSegments(segments)
         guard usable.count >= 2 else { return nil }
 
@@ -1555,6 +1620,9 @@ nonisolated struct RadioScoreCalculator: Sendable {
         for i in 0..<usable.count {
             let atcSeg = usable[i]
             guard speaker(of: atcSeg) == .atc else { continue }
+            if Self.isAddressedToOtherAircraft(atcSeg.text, ownAircraftTail: ownAircraftTail) {
+                continue
+            }
             let expectedTokens = Self.extractClearanceTokens(from: atcSeg.text)
             guard !expectedTokens.isEmpty else { continue }
 
@@ -1567,7 +1635,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 guard candidateRole == .pilot else { continue }
                 let gap = candidate.audioStartTime - atcSeg.audioEndTime
                 if gap >= -0.5 && gap <= Self.readbackSearchWindowSeconds {
-                    if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
+                    if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text)
+                        || Self.isAddressedToOtherAircraft(candidate.text, ownAircraftTail: ownAircraftTail) {
                         continue
                     }
                     matchedPilot = candidate
@@ -1589,7 +1658,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
         return pairScores.reduce(0.0, +) / Double(pairScores.count)
     }
 
-    func calculateResponseLatency(segments: [TranscriptSegmentRecord]) -> Double? {
+    func calculateResponseLatency(
+        segments: [TranscriptSegmentRecord],
+        ownAircraftTail: String? = nil
+    ) -> Double? {
         let usable = scorableSegments(segments)
         guard usable.count >= 2 else { return nil }
 
@@ -1597,19 +1669,24 @@ nonisolated struct RadioScoreCalculator: Sendable {
         for i in 0..<(usable.count - 1) {
             let atcSeg = usable[i]
             guard speaker(of: atcSeg) == .atc else { continue }
+            if Self.isAddressedToOtherAircraft(atcSeg.text, ownAircraftTail: ownAircraftTail) {
+                continue
+            }
             for j in (i + 1)..<usable.count {
                 let candidate = usable[j]
                 let candidateRole = speaker(of: candidate)
                 let latency = candidate.audioStartTime - atcSeg.audioEndTime
                 if latency > Self.plausibleReplyWindow.upperBound { break }
                 if candidateRole == .unknown {
-                    if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
+                    if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text)
+                        || Self.isAddressedToOtherAircraft(candidate.text, ownAircraftTail: ownAircraftTail) {
                         continue
                     }
                     break
                 }
                 guard candidateRole == .pilot else { break }
-                if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
+                if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text)
+                    || Self.isAddressedToOtherAircraft(candidate.text, ownAircraftTail: ownAircraftTail) {
                     continue
                 }
                 if Self.plausibleReplyWindow.contains(latency) {
@@ -1636,10 +1713,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
         segments: [TranscriptSegmentRecord],
         ownAircraftTail: String? = nil
     ) -> RadioScoreSummary {
-        let brevity = calculateBrevity(segments: segments)
+        let brevity = calculateBrevity(segments: segments, ownAircraftTail: ownAircraftTail)
         let phraseology = calculatePhraseology(segments: segments, ownAircraftTail: ownAircraftTail)
-        let readback = calculateReadbackAccuracy(segments: segments)
-        let latency = calculateResponseLatency(segments: segments)
+        let readback = calculateReadbackAccuracy(segments: segments, ownAircraftTail: ownAircraftTail)
+        let latency = calculateResponseLatency(segments: segments, ownAircraftTail: ownAircraftTail)
 
         var weightedSum = 0.0
         var totalWeight = 0.0
@@ -1650,8 +1727,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
         let overall: Double? = totalWeight > 0 ? (weightedSum / totalWeight) : nil
         let usable = scorableSegments(segments)
-        let pilotCount = usable.filter { speaker(of: $0) == .pilot }.count
-        let atcCount = usable.filter { speaker(of: $0) == .atc }.count
+        let pilotCount = ownshipPilotSegments(segments, ownAircraftTail: ownAircraftTail).count
+        let atcCount = usable.filter {
+            speaker(of: $0) == .atc && !Self.isAddressedToOtherAircraft($0.text, ownAircraftTail: ownAircraftTail)
+        }.count
 
         return RadioScoreSummary(
             overallScore: overall,

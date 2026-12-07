@@ -142,14 +142,19 @@ final class ReplayEngine {
         flightID: UUID,
         recordingDB: RecordingDatabase,
         stagedAudio: StagedAudioFile?,
-        flightStartDate: Date? = nil
+        flightStartDate: Date? = nil,
+        afterTranscriptRead: (@Sendable () throws -> Void)? = nil
     ) throws {
         cleanup()
         do {
-            // Fetch data from GRDB
-            trackPoints = try recordingDB.trackPoints(forFlight: flightID)
-            transcriptSegments = try recordingDB.transcriptSegments(forFlight: flightID)
-            phaseMarkers = try recordingDB.phaseMarkers(forFlight: flightID)
+            // Fetch track points, transcripts, and phase markers within one atomic GRDB read snapshot
+            let snapshot = try recordingDB.flightSummarySnapshot(
+                forFlight: flightID,
+                afterTranscriptRead: afterTranscriptRead
+            )
+            trackPoints = snapshot.trackPoints
+            transcriptSegments = snapshot.transcriptSegments
+            phaseMarkers = snapshot.phaseMarkers
 
             let transcriptOrigin = transcriptSegments.first.map {
                 $0.timestamp.addingTimeInterval(-max(0, $0.audioStartTime))
