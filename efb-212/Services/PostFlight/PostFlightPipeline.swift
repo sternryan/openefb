@@ -213,7 +213,7 @@ nonisolated enum PostFlightPipeline {
         flightID: UUID,
         startedAt: Date,
         fallbackAudioURL: URL?,
-        trustedAudioRoot: URL? = nil,
+        trustedAudioRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
         ownAircraftTail: String? = nil,
         pipelineID: String = "on_device",
         locale: Locale = Locale(identifier: "en-US"),
@@ -362,7 +362,7 @@ nonisolated enum PostFlightPipeline {
     static func runOnAudioFile(
         flightID: UUID,
         audioURL: URL,
-        trustedAudioRoot: URL? = nil,
+        trustedAudioRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
         startedAt: Date,
         ownAircraftTail: String? = nil,
         pipelineID: String = "on_device",
@@ -394,9 +394,9 @@ nonisolated enum PostFlightPipeline {
 
         let phaseMarkers = (try? recordingDB.phaseMarkers(forFlight: flightID)) ?? []
         let transcriptionService = TranscriptionService(recordingDB: recordingDB)
-        let rawSegments = try await transcriptionService.transcribeAudioFile(
+        let rawSegments = try await transcriptionService.transcribeStagedAudioFile(
             flightID: flightID,
-            audioURL: stagedAudioURL,
+            stagedAudioURL: stagedAudioURL,
             startedAt: startedAt,
             phaseMarkers: phaseMarkers,
             locale: locale,

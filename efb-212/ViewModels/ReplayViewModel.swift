@@ -53,24 +53,27 @@ final class ReplayViewModel {
         let fm = FileManager.default
         let resolvedAppSupport = appSupportRoot ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         let rawRecordingsRoot = recordingsRoot ?? FlightBundleImporter.defaultRecordingsDirectory()
-        let canonicalRoot = rawRecordingsRoot.standardizedFileURL.resolvingSymlinksInPath()
-        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
 
         let candidateURL: URL
         if storedPath.hasPrefix("/") {
             candidateURL = URL(fileURLWithPath: storedPath)
         } else if let resolvedAppSupport {
-            candidateURL = resolvedAppSupport.appendingPathComponent(storedPath)
+            candidateURL = resolvedAppSupport
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .appendingPathComponent(storedPath)
         } else {
             return nil
         }
 
-        guard fm.fileExists(atPath: candidateURL.path) else { return nil }
-        let canonicalTarget = candidateURL.standardizedFileURL.resolvingSymlinksInPath()
-        guard canonicalTarget.path.hasPrefix(rootPrefix) else { return nil }
-        let values = try? canonicalTarget.resourceValues(forKeys: [.isRegularFileKey])
-        guard values?.isRegularFile == true else { return nil }
-        return canonicalTarget
+        guard let opened = try? FlightBundleReader.openTrustedRegularFileFD(
+            from: candidateURL,
+            trustedRoot: rawRecordingsRoot
+        ) else {
+            return nil
+        }
+        Darwin.close(opened.fd)
+        return opened.canonicalURL
     }
 
     /// Load flight data from RecordingDatabase and optional audio file.

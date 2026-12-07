@@ -854,6 +854,51 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain 4000, correction, 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 100.0)
 
+        // Comma-separated runway action ("Runway 27, cleared for takeoff, correction, 28") resolves across the comma via SpeakerMapper fallback
+        let mappedRunwayFirstWrong = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Runway 27, cleared for takeoff, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "takeoff"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, cleared for takeoff runway 27", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "takeoff"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedRunwayFirstWrong.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: mappedRunwayFirstWrong).readbackAccuracyScore == 0.0)
+
+        let mappedRunwayFirstRight = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Runway 27, cleared for takeoff, correction, 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "takeoff"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Roger, cleared for takeoff runway 28", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "takeoff"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedRunwayFirstRight.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: mappedRunwayFirstRight).readbackAccuracyScore == 100.0)
+
+        // Thousands-separator comma ("maintain 4,000, correction, 5000") normalizes before clause splitting
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 4,000, correction, 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 4,000, correction, 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, maintain 4,000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 50.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270, maintain 4,000, correction, 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, heading 270, maintain 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Corrected negative query ("confirm we should not...") keeps 0%, while negative commitment ("will not...") keeps 100%
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, confirm we should not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, will not cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -1486,6 +1531,7 @@ struct PostFlightPipelineTests {
             _ = try await PostFlightPipeline.runOnAudioFile(
                 flightID: flightID,
                 audioURL: wavURL,
+                trustedAudioRoot: dir,
                 startedAt: t0,
                 recordingDB: db,
                 chunkTranscriber: FailingStreamTranscriber(state: failState, sampleBuffer: pcm),
@@ -1560,6 +1606,7 @@ struct PostFlightPipelineTests {
         let standaloneResult = try await PostFlightPipeline.runOnAudioFile(
             flightID: standaloneFlightID,
             audioURL: wavURL,
+            trustedAudioRoot: dir,
             startedAt: t0,
             recordingDB: db,
             chunkTranscriber: MultiTurnStandaloneTranscriber(),
@@ -2008,6 +2055,7 @@ struct PostFlightPipelineTests {
         _ = try await PostFlightPipeline.runOnAudioFile(
             flightID: flightID,
             audioURL: wavURL,
+            trustedAudioRoot: dir,
             startedAt: t0,
             pipelineID: "on_device",
             recordingDB: db,
@@ -2019,6 +2067,7 @@ struct PostFlightPipelineTests {
         _ = try await PostFlightPipeline.runOnAudioFile(
             flightID: flightID,
             audioURL: wavURL,
+            trustedAudioRoot: dir,
             startedAt: t0,
             pipelineID: "alt_pipeline",
             recordingDB: db,
@@ -2038,6 +2087,7 @@ struct PostFlightPipelineTests {
         _ = try await service.transcribeAudioFile(
             flightID: flightID,
             audioURL: wavURL,
+            trustedAudioRoot: dir,
             startedAt: t0,
             chunkTranscriber: DynamicTranscriber(line: "Direct transcription three N81234"),
             persist: true,
@@ -2211,6 +2261,7 @@ struct PostFlightPipelineTests {
                     _ = try await PostFlightPipeline.runOnAudioFile(
                         flightID: flightID,
                         audioURL: wavURL,
+                        trustedAudioRoot: dir,
                         startedAt: t0,
                         recordingDB: db,
                         chunkTranscriber: BlockedFailTranscriber(sig: sig, pcm: pcm),
@@ -2258,6 +2309,7 @@ struct PostFlightPipelineTests {
                 try await PostFlightPipeline.runOnAudioFile(
                     flightID: flightID,
                     audioURL: wavURL,
+                    trustedAudioRoot: dir,
                     startedAt: t0,
                     recordingDB: db,
                     chunkTranscriber: BlockedCancelTranscriber(sig: sig, pcm: pcm),
@@ -2340,6 +2392,7 @@ struct PostFlightPipelineTests {
                     _ = try await PostFlightPipeline.runOnAudioFile(
                         flightID: flightID,
                         audioURL: wavURL,
+                        trustedAudioRoot: dir,
                         startedAt: t0,
                         recordingDB: db,
                         chunkTranscriber: EarlyConsumerExitTranscriber(sig: sig, receiveGate: receiveGate, pcm: pcm),
@@ -2398,6 +2451,7 @@ struct PostFlightPipelineTests {
             try await service.transcribeAudioFile(
                 flightID: flightID,
                 audioURL: wavURL,
+                trustedAudioRoot: dir,
                 startedAt: t0,
                 chunkTranscriber: SuspendedTranscriber(gate: audioGate),
                 persist: true,
@@ -2683,6 +2737,7 @@ struct PostFlightPipelineTests {
         let pipelineRes = try await PostFlightPipeline.runOnAudioFile(
             flightID: flightA,
             audioURL: wavURL,
+            trustedAudioRoot: dir,
             startedAt: t0,
             recordingDB: db,
             chunkTranscriber: DynamicRecordingTranscriber(text: "Roger pipeline speech N81234"),
@@ -2702,6 +2757,7 @@ struct PostFlightPipelineTests {
         _ = try await ts.transcribeAudioFile(
             flightID: flightA,
             audioURL: wavURL,
+            trustedAudioRoot: dir,
             startedAt: t0,
             chunkTranscriber: DynamicRecordingTranscriber(text: "Direct replaced speech N81234"),
             persist: true,
@@ -2992,29 +3048,55 @@ struct PostFlightPipelineTests {
         #expect(try db.radioScores(forFlight: flightStage).isEmpty)
         #expect(try db.flightSummarySnapshot(forFlight: flightStage).radioScore == nil)
 
-        // 2e) Symlink source chunk mid-run mutation test: staging must copy bytes into a non-symlink regular file
+        // 2e) Symlink source chunk (even with identical bytes) must be rejected BEFORE transcription or stitch and preserve DB
+        let symlinkSeedSeg = TranscriptSegmentRecord(flightID: flightStage, timestamp: t0, text: "Preserved before symlink chunk rejection", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let symlinkSeedScore = RadioScoreRecord(flightID: flightStage, pipelineID: "on_device", overallScore: 85.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "SymlinkSeed")
+        try db.savePostFlightAnalysis(flightID: flightStage, segments: [symlinkSeedSeg], radioScore: symlinkSeedScore)
+        let symlinkRevBefore = try db.transcriptRevision(forFlight: flightStage)
+
         let mutableTargetWAV = dir.appendingPathComponent("external-mutable-target.wav")
         try FileManager.default.copyItem(at: originalChunk1Backup, to: mutableTargetWAV)
         try FileManager.default.removeItem(at: loadedStage.chunks[1].fileURL)
         try FileManager.default.createSymbolicLink(at: loadedStage.chunks[1].fileURL, withDestinationURL: mutableTargetWAV)
-        let symlinkInspector = StageSampleInspector()
-        _ = try await PostFlightPipeline.run(
-            bundle: loadedStage,
-            recordingDB: db,
-            chunkTranscriber: SourceMutatingTranscriber(
-                sourceChunk1ToMutate: mutableTargetWAV,
-                sameLengthSwapWAV: sameLengthSwapWAV,
-                inspector: symlinkInspector,
-                readSamples: sampleReader
-            ),
-            diarizer: StageFrameDiarizer(inspector: symlinkInspector, readSamples: sampleReader),
-            commitCriticalSection: Self.allowCommit
-        )
-        #expect(await symlinkInspector.transcriberChunk1IsSymlink == false)
-        #expect(await symlinkInspector.transcriberChunk1FirstSample == 1200)
-        #expect(await symlinkInspector.diarizedIsSymlink == false)
-        #expect(await symlinkInspector.diarizedTotalSamples == 32_000)
-        #expect(await symlinkInspector.diarizedChunk1FirstSample == 1200)
+
+        let symlinkBundleTranscriber = DynamicRecordingTranscriber(text: "Must never transcribe symlinked bundle chunk")
+        do {
+            _ = try await PostFlightPipeline.run(
+                bundle: loadedStage,
+                recordingDB: db,
+                chunkTranscriber: symlinkBundleTranscriber,
+                commitCriticalSection: Self.allowCommit
+            )
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed when bundle chunk is a symlink")
+        } catch let error as PostFlightPipelineError {
+            guard case .bundleVerificationFailed = error else {
+                Issue.record("Unexpected PostFlightPipelineError for symlink chunk: \(error)")
+                return
+            }
+        }
+        #expect(await symlinkBundleTranscriber.state.recordedURLs.isEmpty)
+        #expect(try db.transcriptSegments(forFlight: flightStage).map(\.text) == ["Preserved before symlink chunk rejection", "[INTERRUPTION: routeChange]"])
+        #expect(try db.radioScore(forFlight: flightStage)?.overallScore == 85.0)
+        #expect(try db.transcriptRevision(forFlight: flightStage) == symlinkRevBefore)
+
+        let symlinkStitchDest = dir.appendingPathComponent("symlink-stitch-dest.wav")
+        let symlinkSentinel = Data("SENTINEL_UNTOUCHED".utf8)
+        try symlinkSentinel.write(to: symlinkStitchDest)
+        do {
+            _ = try FlightBundleReader.stitchVerifiedChunks(
+                loadedStage.chunks,
+                audioProtocol: loadedStage.audioProtocol,
+                destinationURL: symlinkStitchDest,
+                bundleDirectoryURL: loadedStage.directoryURL
+            )
+            Issue.record("Expected FlightBundleError.invalidManifest when stitching symlinked chunk")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected FlightBundleError stitching symlink chunk: \(error)")
+                return
+            }
+        }
+        #expect(try Data(contentsOf: symlinkStitchDest) == symlinkSentinel)
 
         // 3) Successful standalone fallback via runForFlight (both missing root and existing empty root)
         let missingRoot = dir.appendingPathComponent("DoesNotExistBundles", isDirectory: true)
@@ -3169,7 +3251,146 @@ struct PostFlightPipelineTests {
             #expect(try db.transcriptSegments(forFlight: trustedGuardFlight).map(\.text) == ["Preserved trusted guard speech"])
             #expect(try db.radioScore(forFlight: trustedGuardFlight)?.overallScore == 88.0)
             #expect(try db.transcriptRevision(forFlight: trustedGuardFlight) == trustedRevBefore)
+
+            // Direct persist: true TranscriptionService.transcribeAudioFile also rejects unsafe audio before transcription
+            let directBlockedTranscriber = DynamicRecordingTranscriber(text: "Must never directly transcribe unsafe audio")
+            let directService = TranscriptionService(recordingDB: db)
+            do {
+                _ = try await directService.transcribeAudioFile(
+                    flightID: trustedGuardFlight,
+                    audioURL: rejectedAudio,
+                    trustedAudioRoot: trustedRecordingsDir,
+                    startedAt: t0,
+                    chunkTranscriber: directBlockedTranscriber,
+                    persist: true,
+                    commitCriticalSection: Self.allowCommit
+                )
+                Issue.record("Expected FlightBundleError.invalidManifest for direct transcribeAudioFile on \(rejectedAudio.lastPathComponent)")
+            } catch let error as FlightBundleError {
+                guard case .invalidManifest = error else {
+                    Issue.record("Unexpected FlightBundleError: \(error)")
+                    return
+                }
+            }
+            #expect(await directBlockedTranscriber.state.recordedURLs.isEmpty)
+            #expect(try db.transcriptSegments(forFlight: trustedGuardFlight).map(\.text) == ["Preserved trusted guard speech"])
+            #expect(try db.radioScore(forFlight: trustedGuardFlight)?.overallScore == 88.0)
+            #expect(try db.transcriptRevision(forFlight: trustedGuardFlight) == trustedRevBefore)
         }
+
+        // Omitting trustedAudioRoot defaults to app-owned recordings root and rejects external path
+        let defaultRootTranscriber = DynamicRecordingTranscriber(text: "Must never transcribe outside default root")
+        do {
+            _ = try await TranscriptionService(recordingDB: db).transcribeAudioFile(
+                flightID: trustedGuardFlight,
+                audioURL: outsideWAV,
+                startedAt: t0,
+                chunkTranscriber: defaultRootTranscriber,
+                persist: true,
+                commitCriticalSection: Self.allowCommit
+            )
+            Issue.record("Expected FlightBundleError.invalidManifest when omitting trustedAudioRoot on external WAV")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected FlightBundleError with default root: \(error)")
+                return
+            }
+        }
+        #expect(await defaultRootTranscriber.state.recordedURLs.isEmpty)
+        #expect(try db.transcriptRevision(forFlight: trustedGuardFlight) == trustedRevBefore)
+
+        // 3c) Production ReplayViewModel.resolveTrustedAudioURL -> PostFlightPipeline.runForFlight sequence
+        let prodAppSupport = dir.appendingPathComponent("AppSupportProd", isDirectory: true)
+        let prodRecordings = prodAppSupport.appendingPathComponent("efb-212/recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: prodRecordings, withIntermediateDirectories: true)
+        let prodValidWAV = prodRecordings.appendingPathComponent("prod-valid.wav")
+        let prodOtherWAV = prodRecordings.appendingPathComponent("prod-other.wav")
+        let prodAliasLink = prodRecordings.appendingPathComponent("prod-alias.wav")
+        try FileManager.default.copyItem(at: originalChunk1Backup, to: prodValidWAV)
+        try FileManager.default.copyItem(at: sameLengthSwapWAV, to: prodOtherWAV)
+        try FileManager.default.createSymbolicLink(at: prodAliasLink, withDestinationURL: prodOtherWAV)
+
+        let resolvedValid = try #require(
+            ReplayViewModel.resolveTrustedAudioURL(
+                storedPath: "efb-212/recordings/prod-valid.wav",
+                recordingsRoot: prodRecordings,
+                appSupportRoot: prodAppSupport
+            )
+        )
+        let prodValidFlight = UUID()
+        let prodValidRes = try await PostFlightPipeline.runForFlight(
+            flightID: prodValidFlight,
+            startedAt: t0,
+            fallbackAudioURL: resolvedValid,
+            trustedAudioRoot: prodRecordings,
+            recordingDB: db,
+            bundlesDirectory: emptyRoot,
+            chunkTranscriber: DynamicRecordingTranscriber(text: "Roger resolved standalone N81234"),
+            commitCriticalSection: Self.allowCommit
+        )
+        #expect(prodValidRes.flightID == prodValidFlight)
+        #expect(try db.transcriptSegments(forFlight: prodValidFlight).count == 1)
+
+        // Intra-root cross-flight symlink is rejected by resolveTrustedAudioURL (returns nil) and never falls back to another flight's WAV
+        let prodGuardFlight = UUID()
+        let prodGuardSeg = TranscriptSegmentRecord(flightID: prodGuardFlight, timestamp: t0, text: "Preserved prod resolver guard", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let prodGuardScore = RadioScoreRecord(flightID: prodGuardFlight, pipelineID: "on_device", overallScore: 91.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "ProdGuard")
+        try db.savePostFlightAnalysis(flightID: prodGuardFlight, segments: [prodGuardSeg], radioScore: prodGuardScore)
+        let prodGuardRev = try db.transcriptRevision(forFlight: prodGuardFlight)
+
+        let resolvedAlias = ReplayViewModel.resolveTrustedAudioURL(
+            storedPath: "efb-212/recordings/prod-alias.wav",
+            recordingsRoot: prodRecordings,
+            appSupportRoot: prodAppSupport
+        )
+        #expect(resolvedAlias == nil)
+        let prodBlockedTranscriber = DynamicRecordingTranscriber(text: "Must never transcribe rejected intra-root alias")
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: prodGuardFlight,
+                startedAt: t0,
+                fallbackAudioURL: resolvedAlias,
+                trustedAudioRoot: prodRecordings,
+                recordingDB: db,
+                bundlesDirectory: emptyRoot,
+                chunkTranscriber: prodBlockedTranscriber,
+                commitCriticalSection: Self.allowCommit
+            )
+            Issue.record("Expected PostFlightPipelineError.noAudioSourceAvailable when resolveTrustedAudioURL rejects alias")
+        } catch let error as PostFlightPipelineError {
+            #expect(error == .noAudioSourceAvailable)
+        }
+        #expect(await prodBlockedTranscriber.state.recordedURLs.isEmpty)
+        #expect(try db.transcriptSegments(forFlight: prodGuardFlight).map(\.text) == ["Preserved prod resolver guard"])
+        #expect(try db.radioScore(forFlight: prodGuardFlight)?.overallScore == 91.0)
+        #expect(try db.transcriptRevision(forFlight: prodGuardFlight) == prodGuardRev)
+
+        // Post-resolution TOCTOU symlink swap inside recordings root is caught by stageRegularFile before transcription
+        try FileManager.default.removeItem(at: prodValidWAV)
+        try FileManager.default.createSymbolicLink(at: prodValidWAV, withDestinationURL: prodOtherWAV)
+        let toctouTranscriber = DynamicRecordingTranscriber(text: "Must never transcribe TOCTOU symlink swap")
+        do {
+            _ = try await PostFlightPipeline.runForFlight(
+                flightID: prodGuardFlight,
+                startedAt: t0,
+                fallbackAudioURL: resolvedValid,
+                trustedAudioRoot: prodRecordings,
+                recordingDB: db,
+                bundlesDirectory: emptyRoot,
+                chunkTranscriber: toctouTranscriber,
+                commitCriticalSection: Self.allowCommit
+            )
+            Issue.record("Expected FlightBundleError.invalidManifest on post-resolution symlink swap")
+        } catch let error as FlightBundleError {
+            guard case .invalidManifest = error else {
+                Issue.record("Unexpected FlightBundleError on TOCTOU swap: \(error)")
+                return
+            }
+        }
+        #expect(await toctouTranscriber.state.recordedURLs.isEmpty)
+        #expect(try db.transcriptSegments(forFlight: prodGuardFlight).map(\.text) == ["Preserved prod resolver guard"])
+        #expect(try db.radioScore(forFlight: prodGuardFlight)?.overallScore == 91.0)
+        #expect(try db.transcriptRevision(forFlight: prodGuardFlight) == prodGuardRev)
     }
 
     @Test @MainActor func directBundleEntryIntegrityRevisionConflictAndMidRunQuarantine() async throws {
@@ -3463,6 +3684,7 @@ struct PostFlightPipelineTests {
             try await transcriptionService.transcribeAudioFile(
                 flightID: flightID,
                 audioURL: sealedBundle.chunks[0].fileURL,
+                trustedAudioRoot: dir,
                 startedAt: t0,
                 chunkTranscriber: PausingTranscriber(gate: txAudioGate, text: "Stale audio tx"),
                 commitCriticalSection: appState.makeQuarantineCriticalSection()
@@ -4103,6 +4325,7 @@ struct PostFlightPipelineTests {
             _ = try await transcriptionService.transcribeAudioFile(
                 flightID: flightID,
                 audioURL: sealedBundle.chunks[0].fileURL,
+                trustedAudioRoot: dir,
                 startedAt: t0,
                 chunkTranscriber: noAuthTranscriber,
                 persist: true,
@@ -4168,6 +4391,7 @@ struct PostFlightPipelineTests {
             try await transcriptionService.transcribeAudioFile(
                 flightID: qDirectFlightID,
                 audioURL: qDirectBundle.chunks[0].fileURL,
+                trustedAudioRoot: dir,
                 startedAt: t0,
                 chunkTranscriber: PausingTranscriber(gate: qAudioGate, text: "Blocked quarantined direct audio"),
                 persist: true,
@@ -4203,6 +4427,7 @@ struct PostFlightPipelineTests {
                 flightID: standaloneQFlightID,
                 startedAt: t0,
                 fallbackAudioURL: fallbackAudioURL,
+                trustedAudioRoot: dir,
                 recordingDB: db,
                 bundlesDirectory: emptyBundles,
                 chunkTranscriber: CallCounterTranscriber(text: "Blocked standalone quarantined write N81234"),

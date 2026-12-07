@@ -1069,11 +1069,12 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         return allSegments
     }
 
-    /// Batch transcribe a standalone local WAV/M4A file for a flight and optionally persist segments to GRDB.
+    /// Batch transcribe a standalone local WAV/M4A file within `trustedAudioRoot` and optionally persist segments to GRDB.
     @discardableResult
     func transcribeAudioFile(
         flightID: UUID,
         audioURL: URL,
+        trustedAudioRoot: URL = FlightBundleImporter.defaultRecordingsDirectory(),
         startedAt: Date,
         phaseMarkers: [PhaseMarkerRecord] = [],
         locale: Locale = Locale(identifier: "en-US"),
@@ -1092,8 +1093,62 @@ actor TranscriptionService: TranscriptionServiceProtocol {
         } else {
             capturedRevision = nil
         }
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("openefb-tx-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let ext = audioURL.pathExtension.isEmpty ? "wav" : audioURL.pathExtension
+        let stagedAudioURL = try FlightBundleReader.stageRegularFile(
+            from: audioURL,
+            trustedRoot: trustedAudioRoot,
+            into: tempDir,
+            fileName: "standalone-source.\(ext)"
+        )
+        return try await transcribeStagedAudioFile(
+            flightID: flightID,
+            stagedAudioURL: stagedAudioURL,
+            startedAt: startedAt,
+            phaseMarkers: phaseMarkers,
+            locale: locale,
+            chunkTranscriber: chunkTranscriber,
+            persist: persist,
+            expectedTranscriptRevision: capturedRevision,
+            commitCriticalSection: commitCriticalSection
+        )
+    }
+
+    /// Transcribe an audio file already safely staged into a temporary directory by the pipeline or `transcribeAudioFile`.
+    @discardableResult
+    func transcribeStagedAudioFile(
+        flightID: UUID,
+        stagedAudioURL: URL,
+        startedAt: Date,
+        phaseMarkers: [PhaseMarkerRecord] = [],
+        locale: Locale = Locale(identifier: "en-US"),
+        chunkTranscriber: (any ChunkAudioTranscriber)? = nil,
+        persist: Bool = true,
+        expectedTranscriptRevision: Int64? = nil,
+        commitCriticalSection: (@Sendable (UUID, () throws -> Void) throws -> Void)? = nil
+    ) async throws -> [TranscriptSegmentRecord] {
+        try Task.checkCancellation()
+        let capturedRevision: Int64?
+        if persist {
+            guard let commitCriticalSection else {
+                throw AudioBatchTranscriptionError.missingCommitAuthorization
+            }
+            if let expectedTranscriptRevision {
+                capturedRevision = expectedTranscriptRevision
+            } else {
+                capturedRevision = try recordingDB.transcriptRevision(forFlight: flightID)
+            }
+            try commitCriticalSection(flightID) {}
+        } else {
+            capturedRevision = nil
+        }
         let transcriber = chunkTranscriber ?? AppleOnDeviceChunkTranscriber()
-        let raw = try await transcriber.transcribeChunk(at: audioURL, locale: locale)
+        let raw = try await transcriber.transcribeChunk(at: stagedAudioURL, locale: locale)
         try Task.checkCancellation()
         let segments = buildNormalizedSegments(
             rawSegments: raw,

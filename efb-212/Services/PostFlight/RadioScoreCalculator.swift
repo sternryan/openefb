@@ -419,6 +419,15 @@ nonisolated struct RadioScoreCalculator: Sendable {
 
     private static func resolveBareNumericCorrections(in rawText: String) -> String {
         var text = rawText
+        while true {
+            let collapsed = text.replacingOccurrences(
+                of: "(\\d),(\\d)",
+                with: "$1$2",
+                options: .regularExpression
+            )
+            if collapsed == text { break }
+            text = collapsed
+        }
         var searchOffset = text.startIndex
         while searchOffset < text.endIndex {
             let searchNS = NSRange(searchOffset..<text.endIndex, in: text)
@@ -454,6 +463,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 priorClause = sentenceText
                 priorClauseOffset = 0
             }
+            let priorClauseStart = sentenceText.index(
+                sentenceText.startIndex,
+                offsetBy: min(max(0, priorClauseOffset), sentenceText.count)
+            )
             let priorNS = NSRange(priorClause.startIndex..<priorClause.endIndex, in: priorClause)
 
             func sentenceRange(for localRange: Range<String.Index>) -> Range<String.Index> {
@@ -465,28 +478,31 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     ..< sentenceText.index(sentenceText.startIndex, offsetBy: clampedUpper)
             }
 
-            func polarityPrefix(for localRange: Range<String.Index>, runwayAction: String?) -> String {
-                let fullRange = sentenceRange(for: localRange)
-                if isProhibitedInstruction(in: sentenceText, matchRange: fullRange)
-                    || isMatchRefused(in: sentenceText, matchRange: fullRange) {
+            func polarityPrefix(forSentenceRange fullRange: Range<String.Index>, runwayAction: String?) -> String {
+                let isNegative = isProhibitedInstruction(in: sentenceText, matchRange: fullRange)
+                    || isMatchRefused(in: sentenceText, matchRange: fullRange)
+                let isQuery = isRequestOrQuery(in: sentenceText, matchRange: fullRange)
+                let queryPrefix = isQuery ? "confirm " : ""
+                let negativePrefix: String
+                if isNegative {
                     switch runwayAction {
                     case "takeoff", "land":
-                        return "not "
+                        negativePrefix = "not "
                     default:
-                        return "do not "
+                        negativePrefix = "do not "
                     }
+                } else {
+                    negativePrefix = ""
                 }
-                if isRequestOrQuery(in: sentenceText, matchRange: fullRange) {
-                    return "request "
-                }
-                return ""
+                return queryPrefix + negativePrefix
             }
 
             let tail = String(text[markerRange.upperBound...])
             let tailNS = NSRange(tail.startIndex..<tail.endIndex, in: tail)
 
-            let priorRunways = extractRunwayMentions(from: priorClause, regex: pilotRunwayRegex)
+            let priorRunways = extractRunwayMentions(from: sentenceText, regex: pilotRunwayRegex)
             if let lastPriorRunway = priorRunways.last,
+               lastPriorRunway.range.upperBound > priorClauseStart,
                let runwayMatch = bareRunwayPostCorrectionRegex.firstMatch(in: tail, options: [], range: tailNS),
                runwayMatch.numberOfRanges >= 3,
                let wsRange = Range(runwayMatch.range(at: 1), in: tail),
@@ -501,7 +517,7 @@ nonisolated struct RadioScoreCalculator: Sendable {
                 case "line_up_and_wait": canonicalPrefix = "line up and wait runway "
                 default: canonicalPrefix = "runway "
                 }
-                let replacement = polarityPrefix(for: lastPriorRunway.range, runwayAction: lastPriorRunway.action)
+                let replacement = polarityPrefix(forSentenceRange: lastPriorRunway.range, runwayAction: lastPriorRunway.action)
                     + canonicalPrefix
                     + designator
                 let replaceStartOffset = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
@@ -520,7 +536,8 @@ nonisolated struct RadioScoreCalculator: Sendable {
                let flHint = clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                let hintRange = Range(flHint.range, in: priorClause) {
                 let digits = String(tail[digitsRange])
-                let replacement = polarityPrefix(for: hintRange, runwayAction: nil) + "maintain flight level \(digits)"
+                let replacement = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil)
+                    + "maintain flight level \(digits)"
                 let replaceStartOffset = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
                 let replaceEndOffset = tail.distance(from: tail.startIndex, to: digitsRange.upperBound)
                 let startIdx = text.index(markerRange.upperBound, offsetBy: replaceStartOffset)
@@ -543,21 +560,21 @@ nonisolated struct RadioScoreCalculator: Sendable {
             if digits.count == 4,
                let sqMatch = clauseSquawkHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                let hintRange = Range(sqMatch.range, in: priorClause) {
-                insertedKeyword = polarityPrefix(for: hintRange, runwayAction: nil) + "squawk "
+                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "squawk "
             } else if digits.count == 3,
                       let hdgMatch = clauseHeadingHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(hdgMatch.range, in: priorClause) {
                 let dir1 = Range(hdgMatch.range(at: 1), in: priorClause).map { String(priorClause[$0]).lowercased() }
                 let dir2 = Range(hdgMatch.range(at: 2), in: priorClause).map { String(priorClause[$0]).lowercased() }
                 let baseHeading = (dir1 ?? dir2).map { "\($0) heading " } ?? "heading "
-                insertedKeyword = polarityPrefix(for: hintRange, runwayAction: nil) + baseHeading
+                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + baseHeading
             } else if digits.count == 3,
                       let flHint = clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(flHint.range, in: priorClause) {
-                insertedKeyword = polarityPrefix(for: hintRange, runwayAction: nil) + "maintain flight level "
+                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "maintain flight level "
             } else if let altHint = clauseAltitudeHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(altHint.range, in: priorClause) {
-                insertedKeyword = polarityPrefix(for: hintRange, runwayAction: nil) + "maintain "
+                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "maintain "
             }
 
             guard let keyword = insertedKeyword else {
