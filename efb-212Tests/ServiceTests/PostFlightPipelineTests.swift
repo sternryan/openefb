@@ -313,7 +313,7 @@ struct PostFlightPipelineTests {
         while offset + 8 <= data.count {
             let chunkID = String(data: data.subdata(in: offset..<(offset + 4)), encoding: .ascii)
             let rawSize = data.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes {
-                UInt32(littleEndian: $0.load(as: UInt32.self))
+                UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))
             }
             let payloadStart = offset + 8
             let chunkSize = Int(rawSize)
@@ -323,8 +323,9 @@ struct PostFlightPipelineTests {
                 let pcm = data.subdata(in: payloadStart..<payloadEnd)
                 let count = pcm.count / MemoryLayout<Int16>.size
                 return pcm.withUnsafeBytes { raw in
-                    let buf = raw.bindMemory(to: Int16.self)
-                    return (0..<count).map { Int16(littleEndian: buf[$0]) }
+                    (0..<count).map {
+                        Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * MemoryLayout<Int16>.size, as: Int16.self))
+                    }
                 }
             }
             let paddedSize = (chunkSize + 1) & ~1
@@ -333,31 +334,163 @@ struct PostFlightPipelineTests {
         return []
     }
 
-    @Test func boundedTimeoutHelpersClaimTimeoutBeforeCancelAndWAVParserIgnoresMetadataChunks() async throws {
-        let cancelOnlyVoidTask = Task<Void, Never> {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(5))
+    private nonisolated final class CancelOrderProbe: @unchecked Sendable {
+        private let workerFinishedSem = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var cont: CheckedContinuation<Int, Never>?
+        private var cancelWaiters: [CheckedContinuation<Bool, Never>] = []
+        private var finishedWaiters: [CheckedContinuation<Bool, Never>] = []
+        private var resolved = false
+        private var sawCancel = false
+        private var workerFinished = false
+
+        var didObserveCancel: Bool {
+            lock.withLock { sawCancel }
+        }
+
+        func waitUntilResumed() async -> Int {
+            defer { markWorkerFinished() }
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    let immediate: Int? = lock.withLock {
+                        if sawCancel { return 999 }
+                        if resolved { return -1 }
+                        self.cont = cont
+                        return nil
+                    }
+                    if let immediate {
+                        cont.resume(returning: immediate)
+                    }
+                }
+            } onCancel: {
+                let (c, cWaiters): (CheckedContinuation<Int, Never>?, [CheckedContinuation<Bool, Never>]) = self.lock.withLock {
+                    self.sawCancel = true
+                    let continuation: CheckedContinuation<Int, Never>?
+                    if !self.resolved {
+                        self.resolved = true
+                        continuation = self.cont
+                        self.cont = nil
+                    } else {
+                        continuation = nil
+                    }
+                    let cw = self.cancelWaiters
+                    self.cancelWaiters.removeAll()
+                    return (continuation, cw)
+                }
+                c?.resume(returning: 999)
+                for w in cWaiters {
+                    w.resume(returning: true)
+                }
+                _ = self.workerFinishedSem.wait(timeout: .now() + .milliseconds(50))
             }
+        }
+
+        private func markWorkerFinished() {
+            workerFinishedSem.signal()
+            let fWaiters: [CheckedContinuation<Bool, Never>] = lock.withLock {
+                workerFinished = true
+                let fw = finishedWaiters
+                finishedWaiters.removeAll()
+                return fw
+            }
+            for w in fWaiters {
+                w.resume(returning: true)
+            }
+        }
+
+        func awaitCancelObserved(timeout: Duration = .milliseconds(500)) async -> Bool {
+            await awaitFlag(isCancel: true, timeout: timeout)
+        }
+
+        func awaitWorkerFinished(timeout: Duration = .milliseconds(500)) async -> Bool {
+            await awaitFlag(isCancel: false, timeout: timeout)
+        }
+
+        private func awaitFlag(isCancel: Bool, timeout: Duration) async -> Bool {
+            await withCheckedContinuation { cont in
+                let already: Bool = lock.withLock {
+                    if isCancel ? sawCancel : workerFinished {
+                        return true
+                    }
+                    if isCancel {
+                        cancelWaiters.append(cont)
+                    } else {
+                        finishedWaiters.append(cont)
+                    }
+                    return false
+                }
+                if already {
+                    cont.resume(returning: true)
+                    return
+                }
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                timer.schedule(deadline: .now() + .nanoseconds(PostFlightPipelineTests.nanoseconds(for: timeout)))
+                timer.setEventHandler { [self] in
+                    let timedOutWaiters: [CheckedContinuation<Bool, Never>] = self.lock.withLock {
+                        if isCancel {
+                            guard !self.sawCancel, !self.cancelWaiters.isEmpty else { return [] }
+                            let list = self.cancelWaiters
+                            self.cancelWaiters.removeAll()
+                            return list
+                        } else {
+                            guard !self.workerFinished, !self.finishedWaiters.isEmpty else { return [] }
+                            let list = self.finishedWaiters
+                            self.finishedWaiters.removeAll()
+                            return list
+                        }
+                    }
+                    for w in timedOutWaiters {
+                        w.resume(returning: false)
+                    }
+                    timer.cancel()
+                }
+                timer.resume()
+            }
+        }
+
+        func releaseFallback() {
+            let c: CheckedContinuation<Int, Never>? = lock.withLock {
+                guard !resolved else { return nil }
+                resolved = true
+                let continuation = cont
+                cont = nil
+                return continuation
+            }
+            c?.resume(returning: -1)
+        }
+    }
+
+    @Test func boundedTimeoutHelpersClaimTimeoutBeforeCancelAndWAVParserIgnoresMetadataChunks() async throws {
+        let voidProbe = CancelOrderProbe()
+        defer { voidProbe.releaseFallback() }
+        let cancelOnlyVoidTask = Task<Void, Never> {
+            _ = await voidProbe.waitUntilResumed()
         }
         #expect(await awaitVoidTaskBounded(cancelOnlyVoidTask, timeout: .milliseconds(30)) == false)
-        await cancelOnlyVoidTask.value
+        #expect(await voidProbe.awaitCancelObserved())
+        #expect(voidProbe.didObserveCancel)
+        #expect(await voidProbe.awaitWorkerFinished())
 
+        let throwingProbe = CancelOrderProbe()
+        defer { throwingProbe.releaseFallback() }
         let cancelOnlyThrowingTask = Task<Int, any Error> {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-            throw CancellationError()
+            return await throwingProbe.waitUntilResumed()
         }
-        #expect(await awaitThrowingTaskBounded(cancelOnlyThrowingTask, timeout: .milliseconds(30)) == nil)
-        _ = await cancelOnlyThrowingTask.result
+        let throwingBoundedOutcome = await awaitThrowingTaskBounded(cancelOnlyThrowingTask, timeout: .milliseconds(30))
+        #expect(throwingBoundedOutcome == nil)
+        #expect(await throwingProbe.awaitCancelObserved())
+        #expect(throwingProbe.didObserveCancel)
+        #expect(await throwingProbe.awaitWorkerFinished())
 
+        let runProbe = CancelOrderProbe()
+        defer { runProbe.releaseFallback() }
         let cancelOnlyRunBounded = await runThrowingTaskBounded(timeout: .milliseconds(30)) {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-            throw CancellationError()
+            return await runProbe.waitUntilResumed()
         }
         #expect(cancelOnlyRunBounded == nil)
+        #expect(await runProbe.awaitCancelObserved())
+        #expect(runProbe.didObserveCancel)
+        #expect(await runProbe.awaitWorkerFinished())
 
         // Silent WAV with leading JUNK chunk before data AND trailing LIST metadata chunk after data
         let dir = try makeTempDir("wav-meta-chunks")
@@ -649,6 +782,45 @@ struct PostFlightPipelineTests {
         let mappedThreeTurn = mapper.applySpeakerMapping(segments: threeTurnPendingATCSegs, diarization: fallbackDiar)
         #expect(mappedThreeTurn.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue, SpeakerRole.pilot.rawValue])
         #expect(RadioScoreCalculator().score(segments: mappedThreeTurn).readbackAccuracyScore == 100.0)
+
+        // R35: Diarized .unknown turn with conflicting callsign leaves pending ATC clearance active for fallback readback
+        let diarMixedConflictSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "N123AB, climb and maintain 5000", confidence: 0.95, audioStartTime: 0.0, audioEndTime: 2.0, flightPhase: "climb"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Skyhawk 456CD, maintaining 6000", confidence: 0.95, audioStartTime: 3.0, audioEndTime: 5.0, flightPhase: "climb"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 6.0, audioEndTime: 8.0, flightPhase: "climb"),
+        ]
+        let diarMixedConflictDiar = DiarizationResult(
+            segments: [
+                DiarizationSegment(speakerID: 0, startTime: 0.0, endTime: 2.0, confidence: 0.95),
+                DiarizationSegment(speakerID: 1, startTime: 3.0, endTime: 5.0, confidence: 0.95),
+            ],
+            processingDuration: 0.05,
+            providerName: "MockDiarizer",
+            usedFallback: false
+        )
+        let mappedDiarUnknownConflict = mapper.applySpeakerMapping(segments: diarMixedConflictSegs, diarization: diarMixedConflictDiar)
+        #expect(mappedDiarUnknownConflict.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.unknown.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(RadioScoreCalculator().score(segments: mappedDiarUnknownConflict).readbackAccuracyScore == 100.0)
+
+        // Control: diarized .unknown without conflicting callsign clears pending ATC clearance
+        let diarMixedNeutralSegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "N123AB, climb and maintain 5000", confidence: 0.95, audioStartTime: 0.0, audioEndTime: 2.0, flightPhase: "climb"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Background cabin noise", confidence: 0.95, audioStartTime: 3.0, audioEndTime: 4.0, flightPhase: "climb"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 5.0, audioEndTime: 7.0, flightPhase: "climb"),
+        ]
+        let mappedDiarUnknownNeutral = mapper.applySpeakerMapping(segments: diarMixedNeutralSegs, diarization: diarMixedConflictDiar)
+        #expect(mappedDiarUnknownNeutral.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.unknown.rawValue, SpeakerRole.atc.rawValue])
+
+        // R35: Valid single-digit US tail numbers (N1, N2, November 1, November 2) participate in callsign matching; N0 excluded
+        #expect(SpeakerMapper.extractNormalizedCallsigns(in: "N1, climb and maintain 5000") == [.gaFull("1")])
+        #expect(SpeakerMapper.extractNormalizedCallsigns(in: "November 2, roger") == [.gaFull("2")])
+        #expect(SpeakerMapper.extractNormalizedCallsigns(in: "N0, roger").isEmpty)
+        #expect(SpeakerMapper.hasConflictingExplicitCallsigns(atcText: "N1, maintain 5000", replyText: "N2, maintaining 5000") == true)
+        #expect(SpeakerMapper.hasConflictingExplicitCallsigns(atcText: "N1, maintain 5000", replyText: "November 1, maintaining 5000") == false)
+        #expect(RadioScoreCalculator().calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "N1, maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 5000, N2", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == nil)
     }
 
     @Test func radioScoreCalculatorDimensionsAndNilSemantics() throws {
@@ -1604,6 +1776,21 @@ struct PostFlightPipelineTests {
         ]
         #expect(calc.calculateResponseLatency(segments: callsignFilteredLatencySegs) == 60.0)
 
+        // R35: Latency pairing skips conflicting-callsign .unknown turns while neutral .unknown still breaks pairing
+        let unknownConflictLatencySegs = [
+            TranscriptSegmentRecord(flightID: flightID, text: "N123AB, maintain 5000", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "cruise", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "United 456, roger", confidence: 0.9, audioStartTime: 2.5, audioEndTime: 3.0, flightPhase: "cruise", speaker: "unknown"),
+            TranscriptSegmentRecord(flightID: flightID, text: "N123AB, maintaining 5000", confidence: 0.9, audioStartTime: 3.5, audioEndTime: 5.0, flightPhase: "cruise", speaker: "pilot"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Fly heading 270", confidence: 0.9, audioStartTime: 10, audioEndTime: 12, flightPhase: "cruise", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Heading 270", confidence: 0.9, audioStartTime: 13.5, audioEndTime: 15, flightPhase: "cruise", speaker: "pilot"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Contact tower 118.5", confidence: 0.9, audioStartTime: 20, audioEndTime: 22, flightPhase: "approach", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Tower 118.5", confidence: 0.9, audioStartTime: 23.5, audioEndTime: 25, flightPhase: "approach", speaker: "pilot"),
+        ]
+        #expect(calc.calculateResponseLatency(segments: unknownConflictLatencySegs) == 100.0)
+        var neutralUnknownLatencySegs = unknownConflictLatencySegs
+        neutralUnknownLatencySegs[1] = TranscriptSegmentRecord(flightID: flightID, text: "Static break", confidence: 0.9, audioStartTime: 2.5, audioEndTime: 3.0, flightPhase: "cruise", speaker: "unknown")
+        #expect(calc.calculateResponseLatency(segments: neutralUnknownLatencySegs) == nil)
+
         // Bare 180 heading or FL180 must not satisfy 180 feet altitude readback
         #expect(calc.calculateReadbackAccuracy(segments: [
             TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 180 feet", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -1988,6 +2175,69 @@ struct PostFlightPipelineTests {
         let expectedFourDimOverall = fdB * 0.20 + fdP * 0.30 + fdR * 0.35 + fdL * 0.15
         let actualFourDimOverall = try #require(fourDimSummary.overallScore)
         #expect(abs(actualFourDimOverall - expectedFourDimOverall) < 0.01)
+
+        // R35: Climb vs descend vertical direction enforcement on altitude and flight-level readbacks
+        #expect(RadioScoreCalculator.extractClearanceTokens(from: "Climb and maintain 5000") == [
+            RadioScoreCalculator.ClearanceToken(kind: .altitude, value: "climb:5000")
+        ])
+        #expect(RadioScoreCalculator.extractClearanceTokens(from: "Descend and maintain FL180") == [
+            RadioScoreCalculator.ClearanceToken(kind: .altitude, value: "descend:flight level 180")
+        ])
+        // Opposite vertical directions must be rejected (0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, descending 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Descend and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "descent", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, climbing 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "descent", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain FL180", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, descending flight level 180", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Descend and maintain flight level 240", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "descent", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, climbing to FL240", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "descent", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, descending out of 7000 for 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        // Matching or neutral readbacks score 100.0
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, climbing 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintaining 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain FL180", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, FL180", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, climbing 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        // Corrections preserve vertical direction
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 4000, correction, 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, descending 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 4000, correction, 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, climbing 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, descending 4000, correction, 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Climb and maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 3, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, descending 5000, correction, climbing 5000", confidence: 0.95, audioStartTime: 4, audioEndTime: 6, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
     }
 
     @Test func noisePreprocessorAndDiarizerGracefulFallback() async throws {
@@ -2456,6 +2706,12 @@ struct PostFlightPipelineTests {
         let seededBaselineSegs = try db.transcriptSegments(forFlight: flightID)
         let seededBaselineScores = try db.radioScores(forFlight: flightID)
         let seededBaselineRev = try db.transcriptRevision(forFlight: flightID)
+        #expect(seededBaselineSegs.count == 1)
+        #expect(seededBaselineSegs.first?.text == "Prior cleared for takeoff")
+        #expect(seededBaselineSegs.first?.speaker == SpeakerRole.atc.rawValue)
+        #expect(seededBaselineScores.count == 1)
+        #expect(seededBaselineScores.first?.overallScore == 88.0)
+        #expect(seededBaselineScores.first?.diarizationProvider == "Prior Provider")
 
         struct WorkingStubTranscriber: ChunkAudioTranscriber {
             func transcribeChunk(at audioURL: URL, locale: Locale) async throws -> [RawChunkTranscriptSegment] {
@@ -3016,8 +3272,8 @@ struct PostFlightPipelineTests {
                 let samples = try readSamples(audioURL)
                 let midFirstHalf = samples.count > 100 ? samples[100] : 0
                 let midSecondHalf = samples.count > 16_100 ? samples[16_100] : 0
-                #expect(abs(midFirstHalf) == 300)
-                #expect(abs(midSecondHalf) == 450)
+                #expect(midFirstHalf.magnitude == 300)
+                #expect(midSecondHalf.magnitude == 450)
                 await state.record(url: audioURL, frames: file.length)
                 progressHandler(1.0)
                 return DiarizationResult(
@@ -4528,14 +4784,17 @@ struct PostFlightPipelineTests {
         }
 
         func markUnblockLoopFinished(attempts: Int, exhausted: Bool) {
-            let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+            let (cont, attemptSem): (CheckedContinuation<Bool, Never>?, DispatchSemaphore?) = lock.withLock {
                 unblockAttempts = attempts
                 unblockDidExhaust = exhausted
                 unblockLoopDone = true
                 let c = unblockCont?.cont
                 unblockCont = nil
-                return c
+                let sem = firstAttemptCont?.sem
+                firstAttemptCont = nil
+                return (c, sem)
             }
+            attemptSem?.signal()
             cont?.resume(returning: true)
         }
 
@@ -4562,13 +4821,22 @@ struct PostFlightPipelineTests {
 
         func waitForUnblockAttemptCount(atLeast target: Int, timeout: TimeInterval = 2.0) -> Bool {
             let sem = DispatchSemaphore(value: 0)
-            let alreadyReached: Bool = lock.withLock {
+            let immediate: Bool? = lock.withLock {
+                if unblockLoopDone { return false }
                 if currentAttempts >= target { return true }
                 firstAttemptCont = (target, sem)
-                return false
+                return nil
             }
-            if alreadyReached { return true }
-            return sem.wait(timeout: .now() + timeout) == .success
+            if let immediate {
+                return immediate
+            }
+            let signaled = sem.wait(timeout: .now() + timeout) == .success
+            return lock.withLock {
+                if let current = firstAttemptCont, current.sem === sem {
+                    firstAttemptCont = nil
+                }
+                return signaled && currentAttempts >= target && !unblockLoopDone
+            }
         }
 
         func waitForUnblockLoopFinished(timeout: Duration = .seconds(3)) async -> Bool {
@@ -7384,7 +7652,9 @@ struct PostFlightPipelineTests {
             existingBox: delayedInputBox
         ) {
             // Gate FIFO reader until the watchdog records >= 1 failed non-blocking writer attempt
-            _ = delayedInputBox.waitForUnblockAttemptCount(atLeast: 1, timeout: 2.0)
+            guard delayedInputBox.waitForUnblockAttemptCount(atLeast: 1, timeout: 2.0) else {
+                return false
+            }
             let rfd = delayedFIFOPath.withCString { Darwin.open($0, O_RDONLY) }
             if rfd >= 0 {
                 var byte: UInt8 = 0
@@ -7834,10 +8104,11 @@ struct PostFlightPipelineTests {
         #expect(stitchedControlSamples == expectedControlSamples)
         let expectedPCMByteCount = expectedControlSamples.count * MemoryLayout<Int16>.size
         let controlStitchedData = try Data(contentsOf: controlUnverifiedDest)
+        try #require(controlStitchedData.count >= 44)
         #expect(controlStitchedData.count == 44 + expectedPCMByteCount)
         #expect(abs(controlStitchedDuration - 1.0) < 0.05)
-        let headerDataByteCount = controlStitchedData.subdata(in: 40..<44).withUnsafeBytes {
-            Int(UInt32(littleEndian: $0.load(as: UInt32.self)))
+        let headerDataByteCount = controlStitchedData.withUnsafeBytes {
+            Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self)))
         }
         #expect(headerDataByteCount == expectedPCMByteCount)
 

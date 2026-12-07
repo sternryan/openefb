@@ -215,21 +215,32 @@ nonisolated struct RadioScoreCalculator: Sendable {
     }()
 
     private static let clauseFlightLevelHintRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "\\b(?:flight\\s+level|fl)\\s*\\d{3}\\b", options: [.caseInsensitive])
+        try! NSRegularExpression(
+            pattern: "\\b(?:(climb|descend)(?:ing)?\\s+(?:(?:and\\s+)?maintain(?:ing)?\\s+|to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}\\b",
+            options: [.caseInsensitive]
+        )
     }()
 
     private static let clauseAltitudeHintRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\b(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?|altitude)\\s+\\d{3,5}(?!\\s*\(nonAltitudeUnitPattern)\\b)(?![0-9a-z]|\\.\\d)|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
+            pattern: "\\b(?:(climb|descend)(?:ing)?(?:\\s+(?:(?:and\\s+)?maintain(?:ing)?|to))?|maintain(?:ing)?|altitude)\\s+\\d{3,5}(?!\\s*\(nonAltitudeUnitPattern)\\b)(?![0-9a-z]|\\.\\d)|\\b\\d{3,5}\\s*(?:feet|ft|msl)\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let anyAltitudeMentionRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b))",
+            pattern: "(?:\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:(?:and\\s+)?maintain(?:ing)?\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\\d{3}(?![0-9a-z]|\\.\\d)|\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude)\\s+(?:to\\s+)?(?:(?:and\\s+)?maintain(?:ing)?\\s+)?\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)|(?<![0-9a-z.])\\d{3,5}\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\\d{3,5}(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b))",
             options: [.caseInsensitive]
         )
+    }()
+
+    private static let clauseVerticalDirectionWordRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(climb|descend)(?:ing)?\\b", options: [.caseInsensitive])
+    }()
+
+    private static let altitudeClauseResetPivotRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: "\\b(?:and|then|correction|disregard|maintain(?:ing)?)\\b", options: [.caseInsensitive])
     }()
 
     private static let anySquawkMentionRegex: NSRegularExpression = {
@@ -771,8 +782,10 @@ nonisolated struct RadioScoreCalculator: Sendable {
                let flHint = clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                let hintRange = Range(flHint.range, in: priorClause) {
                 let digits = String(tail[digitsRange])
+                let dirVerb = Range(flHint.range(at: 1), in: priorClause).map { String(priorClause[$0]).lowercased() }
+                let flPrefix = dirVerb.map { "\($0) and maintain flight level " } ?? "maintain flight level "
                 let replacement = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil)
-                    + "maintain flight level \(digits)"
+                    + flPrefix + digits
                 let replaceStartOffset = tail.distance(from: tail.startIndex, to: wsRange.upperBound)
                 let replaceEndOffset = tail.distance(from: tail.startIndex, to: digitsRange.upperBound)
                 let startIdx = text.index(markerRange.upperBound, offsetBy: replaceStartOffset)
@@ -815,11 +828,15 @@ nonisolated struct RadioScoreCalculator: Sendable {
                       !hasAltitudeUnit,
                       let flHint = clauseFlightLevelHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(flHint.range, in: priorClause) {
-                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "maintain flight level "
+                let dirVerb = Range(flHint.range(at: 1), in: priorClause).map { String(priorClause[$0]).lowercased() }
+                let flPrefix = dirVerb.map { "\($0) and maintain flight level " } ?? "maintain flight level "
+                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + flPrefix
             } else if !hasAngleUnit,
                       let altHint = clauseAltitudeHintRegex.firstMatch(in: priorClause, options: [], range: priorNS),
                       let hintRange = Range(altHint.range, in: priorClause) {
-                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + "maintain "
+                let dirVerb = Range(altHint.range(at: 1), in: priorClause).map { String(priorClause[$0]).lowercased() }
+                let altPrefix = dirVerb.map { "\($0) and maintain " } ?? "maintain "
+                insertedKeyword = polarityPrefix(forSentenceRange: sentenceRange(for: hintRange), runwayAction: nil) + altPrefix
             }
 
             guard let keyword = insertedKeyword else {
@@ -1018,13 +1035,41 @@ nonisolated struct RadioScoreCalculator: Sendable {
     private static let clearanceTokenRegexes: [(kind: ClearanceToken.Kind, regex: NSRegularExpression)] = {
         let defs: [(ClearanceToken.Kind, String)] = [
             (.squawk, "\\bsquawk\\s+(\\d{4})(?![0-9a-z]|\\.\\d)"),
-            (.altitude, "\\b(?:maintain|climb\\s+(?:and\\s+)?maintain|descend\\s+(?:and\\s+)?maintain)\\s+((?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)"),
         ]
         return defs.compactMap { kind, pat in
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
             return (kind, regex)
         }
     }()
+
+    private static let atcAltitudeRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(?:(climb|descend)\\s+(?:and\\s+)?maintain|maintain)\\s+((?:\\d{1,2},?\\d{3}|\\d{3})|(?:flight\\s+level|fl)\\s*\\d{3})(?![0-9a-z]|\\.\\d|\\s*\(nonAltitudeUnitPattern)\\b)",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static func inferredLocalVerticalDirection(before matchStart: String.Index, in text: String) -> String? {
+        let prefix = text[..<matchStart]
+        var clauseStart = prefix.startIndex
+        if let punctIdx = prefix.lastIndex(where: { $0 == "," || $0 == "." || $0 == ";" || $0 == "?" || $0 == "!" }) {
+            clauseStart = prefix.index(after: punctIdx)
+        }
+        let sub = String(prefix[clauseStart...])
+        let subRange = NSRange(sub.startIndex..<sub.endIndex, in: sub)
+        var scanStart = sub.startIndex
+        if let lastPivot = altitudeClauseResetPivotRegex.matches(in: sub, options: [], range: subRange).last,
+           let pivotRange = Range(lastPivot.range, in: sub) {
+            scanStart = pivotRange.upperBound
+        }
+        let localStr = String(sub[scanStart...])
+        let localNS = NSRange(localStr.startIndex..<localStr.endIndex, in: localStr)
+        guard let dirMatch = clauseVerticalDirectionWordRegex.matches(in: localStr, options: [], range: localNS).last,
+              let dirRange = Range(dirMatch.range(at: 1), in: localStr) else {
+            return nil
+        }
+        return localStr[dirRange].lowercased()
+    }
 
     private static func normalizeForClearanceMatch(_ text: String) -> String {
         let noDigitCommas = text.lowercased().replacingOccurrences(
@@ -1172,6 +1217,43 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     && !isRequestOrQuery(in: text, matchRange: item.range) {
                 tokens.append(item.token)
             }
+        }
+
+        let rawAltMatches = atcAltitudeRegex.matches(in: text, options: [], range: range).compactMap { match -> (token: ClearanceToken, range: Range<String.Index>)? in
+            guard match.numberOfRanges >= 3,
+                  let fullRange = Range(match.range, in: text),
+                  let valRange = Range(match.range(at: 2), in: text) else {
+                return nil
+            }
+            var normalized = normalizeForClearanceMatch(String(text[valRange]))
+            if normalized.hasPrefix("fl") {
+                let tailDigits = normalized.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                if tailDigits.count == 3, tailDigits.allSatisfy(\.isNumber) {
+                    normalized = "flight level \(tailDigits)"
+                }
+            }
+            guard !normalized.isEmpty else { return nil }
+            let tokenValue: String
+            if let dirRange = Range(match.range(at: 1), in: text) {
+                tokenValue = "\(text[dirRange].lowercased()):\(normalized)"
+            } else {
+                tokenValue = normalized
+            }
+            return (ClearanceToken(kind: .altitude, value: tokenValue), fullRange)
+        }
+        let activeAltMatches = filterRetractedMentions(
+            rawAltMatches,
+            in: text,
+            rangeOf: { $0.range },
+            hasKindReplacementAfterCorrection: { after in
+                let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
+                return anyAltitudeMentionRegex.firstMatch(in: after, options: [], range: nsRange) != nil
+            }
+        )
+        for item in activeAltMatches
+            where !isProhibitedInstruction(in: text, matchRange: item.range)
+                && !isRequestOrQuery(in: text, matchRange: item.range) {
+            tokens.append(item.token)
         }
 
         let activeRunways = filterRetractedRunwayMentions(
@@ -1389,13 +1471,57 @@ nonisolated struct RadioScoreCalculator: Sendable {
                     && !isRequestOrQuery(in: normalizedReply, matchRange: $0.range)
             }
         case .altitude:
-            if token.value.hasPrefix("flight level ") {
-                let digits = String(token.value.dropFirst("flight level ".count))
-                let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
-                pattern = "\\b(?:(?:maintain(?:ing)?|climb(?:ing)?|descend(?:ing)?)\\s+(?:and\\s+maintain\\s+)?(?:to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d|\\s*(?:\(Self.nonAltitudeUnitPattern)|feet|ft|msl)\\b)"
+            let parts = token.value.split(separator: ":", maxSplits: 1).map(String.init)
+            let expectedDirection: String?
+            let baseValue: String
+            if parts.count == 2 && (parts[0] == "climb" || parts[0] == "descend") {
+                expectedDirection = parts[0]
+                baseValue = parts[1]
             } else {
+                expectedDirection = nil
+                baseValue = token.value
+            }
+
+            let altPattern: String
+            if baseValue.hasPrefix("flight level ") {
+                let digits = String(baseValue.dropFirst("flight level ".count))
+                let escapedDigits = NSRegularExpression.escapedPattern(for: digits)
+                altPattern = "\\b(?:(?:(climb|descend)(?:ing)?|maintain(?:ing)?)\\s+(?:(?:and\\s+)?maintain(?:ing)?\\s+|to\\s+)?)?(?:flight\\s+level|fl)\\s*\(escapedDigits)(?![0-9a-z]|\\.\\d|\\s*(?:\(Self.nonAltitudeUnitPattern)|feet|ft|msl)\\b)"
+            } else {
+                let escapedBase = NSRegularExpression.escapedPattern(for: baseValue)
                 let nonAltitudeUnitLookahead = "(?![0-9a-z]|\\.\\d|\\s*\(Self.nonAltitudeUnitPattern)\\b)"
-                pattern = "(?:\\b(?:maintain|maintaining|climb(?:ing)?|descend(?:ing)?|altitude|to|for|at|through)\\s+(?:to\\s+)?(?:and\\s+maintain\\s+)?\(escaped)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escaped)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escaped)\(nonAltitudeUnitLookahead))"
+                altPattern = "(?:\\b(?:(climb|descend)(?:ing)?(?:\\s+(?:(?:and\\s+)?maintain(?:ing)?|to|through|for))?|maintain(?:ing)?|altitude|to|for|at|through)\\s+\(escapedBase)\(nonAltitudeUnitLookahead)|(?<![0-9a-z.])\(escapedBase)\\s*(?:feet|ft|msl)\\b|(?<!\\bsquawk\\s)(?<!\\bsquawking\\s)(?<!\\btransponder\\s)(?<!\\bheading\\s)(?<!\\bhdg\\s)(?<!\\bfly\\s)(?<!\\bturn\\s)(?<!\\bleft\\s)(?<!\\bright\\s)(?<!\\brunway\\s)(?<!\\brwy\\s)(?<!\\baltimeter\\s)(?<!\\bspeed\\s)(?<!\\bairspeed\\s)(?<!\\bflight\\slevel\\s)(?<!\\bfl\\s)(?<![0-9a-z.])\(escapedBase)\(nonAltitudeUnitLookahead))"
+            }
+            guard let altRegex = try? NSRegularExpression(pattern: altPattern, options: [.caseInsensitive]) else {
+                return false
+            }
+            let altRange = NSRange(normalizedReply.startIndex..<normalizedReply.endIndex, in: normalizedReply)
+            let rawAltMatches = altRegex.matches(in: normalizedReply, options: [], range: altRange).compactMap { match -> (range: Range<String.Index>, direction: String?)? in
+                guard let fullRange = Range(match.range, in: normalizedReply) else { return nil }
+                let capturedDir = match.numberOfRanges >= 2
+                    ? Range(match.range(at: 1), in: normalizedReply).map { normalizedReply[$0].lowercased() }
+                    : nil
+                let direction = capturedDir ?? Self.inferredLocalVerticalDirection(before: fullRange.lowerBound, in: normalizedReply)
+                return (fullRange, direction)
+            }
+            let activeAltMatches = filterRetractedMentions(
+                rawAltMatches,
+                in: normalizedReply,
+                rangeOf: { $0.range },
+                hasKindReplacementAfterCorrection: { after in
+                    let nsRange = NSRange(after.startIndex..<after.endIndex, in: after)
+                    return Self.anyAltitudeMentionRegex.firstMatch(in: after, options: [], range: nsRange) != nil
+                }
+            )
+            return activeAltMatches.contains { item in
+                guard !isMatchRefused(in: normalizedReply, matchRange: item.range),
+                      !isRequestOrQuery(in: normalizedReply, matchRange: item.range) else {
+                    return false
+                }
+                if let expectedDirection, let actualDirection = item.direction {
+                    return actualDirection == expectedDirection
+                }
+                return true
             }
         }
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
@@ -1473,9 +1599,16 @@ nonisolated struct RadioScoreCalculator: Sendable {
             guard speaker(of: atcSeg) == .atc else { continue }
             for j in (i + 1)..<usable.count {
                 let candidate = usable[j]
-                guard speaker(of: candidate) == .pilot else { break }
+                let candidateRole = speaker(of: candidate)
                 let latency = candidate.audioStartTime - atcSeg.audioEndTime
                 if latency > Self.plausibleReplyWindow.upperBound { break }
+                if candidateRole == .unknown {
+                    if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
+                        continue
+                    }
+                    break
+                }
+                guard candidateRole == .pilot else { break }
                 if SpeakerMapper.hasConflictingExplicitCallsigns(atcText: atcSeg.text, replyText: candidate.text) {
                     continue
                 }

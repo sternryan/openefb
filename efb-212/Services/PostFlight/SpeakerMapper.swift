@@ -363,14 +363,14 @@ nonisolated struct SpeakerMapper: Sendable {
 
     private static let usTailCallsignRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\bn(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
+            pattern: "\\bn(?=[1-9][0-9a-z]{0,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
             options: [.caseInsensitive]
         )
     }()
 
     private static let novemberCallsignRegex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: "\\bnovember\\s+n?(?=[1-9][0-9a-z]{1,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
+            pattern: "\\bnovember\\s+n?(?=[1-9][0-9a-z]{0,4}\\b)([1-9][0-9]{0,4}[a-z]{0,2})\\b",
             options: [.caseInsensitive]
         )
     }()
@@ -565,10 +565,10 @@ nonisolated struct SpeakerMapper: Sendable {
                 if !trimmed.isEmpty {
                     if assignedRole == .atc {
                         pendingATCSegment = seg
-                    } else if assignedRole == .pilot,
+                    } else if (assignedRole == .pilot || assignedRole == .unknown),
                               let pending = pendingATCSegment,
                               Self.hasConflictingExplicitCallsigns(atcText: pending.text, replyText: seg.text) {
-                        // Unrelated pilot turn leaves pending ATC clearance active for the addressed aircraft
+                        // Unrelated pilot/unknown turn leaves pending ATC clearance active for the addressed aircraft
                     } else {
                         pendingATCSegment = nil
                     }
