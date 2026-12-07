@@ -27,6 +27,10 @@ struct AudioInputRouteInfo: Sendable, Equatable, Codable {
     let portType: String
     let isExternal: Bool
 
+    var isUSB: Bool {
+        portType == AVAudioSession.Port.usbAudio.rawValue
+    }
+
     static let unknown = AudioInputRouteInfo(
         portName: "Built-In Microphone",
         portType: AVAudioSession.Port.builtInMic.rawValue,

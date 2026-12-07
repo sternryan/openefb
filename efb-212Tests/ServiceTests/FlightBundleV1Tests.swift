@@ -32,7 +32,7 @@ struct FlightBundleV1Tests {
             sessionID: "20261206T120000Z-test1234",
             source: .iphone,
             startedAt: start,
-            aircraftTail: "N4543A"
+            aircraftTail: "N12345"
         )
 
         let recorder = try ChunkedWAVRecorder(directoryURL: writer.bundleURL, chunkDurationSeconds: 1)
@@ -70,7 +70,7 @@ struct FlightBundleV1Tests {
         #expect(loaded.manifest.source == .iphone)
         #expect(loaded.manifest.hasGPS == true)
         #expect(loaded.manifest.sealed == true)
-        #expect(loaded.manifest.aircraftTail == "N4543A")
+        #expect(loaded.manifest.aircraftTail == "N12345")
         #expect(loaded.chunks.count == 2)
         #expect(loaded.chunks.allSatisfy { $0.receiptVerified })
         #expect(loaded.trackPoints.count == 1)

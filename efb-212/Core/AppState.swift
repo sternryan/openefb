@@ -9,6 +9,9 @@
 
 import Observation
 import CoreLocation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Lightweight transcript segment for UI display in the live transcription panel.
 struct TranscriptDisplayItem: Identifiable, Sendable {
@@ -107,7 +110,30 @@ final class AppState {
 
     // MARK: - Init
 
-    init() {
-        // Default init -- services will be wired in later plans
+    static let preferCockpitRecorderKey = "openefb.preferCockpitRecorder"
+
+    static func orderedTabs(isCompactWidth: Bool) -> [AppTab] {
+        isCompactWidth
+            ? [.recorder, .map, .flights, .logbook, .aircraft, .settings]
+            : [.map, .recorder, .flights, .logbook, .aircraft, .settings]
+    }
+
+    static func resolveInitialTab(isCompactWidth: Bool, preferRecorderOnCompact: Bool) -> AppTab {
+        (isCompactWidth && preferRecorderOnCompact) ? .recorder : .map
+    }
+
+    init(isCompactWidth: Bool? = nil, defaults: UserDefaults = .standard) {
+        let preferRecorder = defaults.object(forKey: Self.preferCockpitRecorderKey) as? Bool ?? true
+        let resolvedCompact: Bool
+        if let isCompactWidth {
+            resolvedCompact = isCompactWidth
+        } else {
+            #if canImport(UIKit)
+            resolvedCompact = UIDevice.current.userInterfaceIdiom == .phone
+            #else
+            resolvedCompact = false
+            #endif
+        }
+        selectedTab = Self.resolveInitialTab(isCompactWidth: resolvedCompact, preferRecorderOnCompact: preferRecorder)
     }
 }

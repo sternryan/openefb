@@ -10,9 +10,19 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @AppStorage(AppState.preferCockpitRecorderKey) private var preferCockpitRecorderOnCompact: Bool = true
+
     var body: some View {
         NavigationStack {
             Form {
+                // Section 0: Cockpit Recorder
+                Section("Cockpit Recorder") {
+                    Toggle("Open Recorder First on iPhone", isOn: $preferCockpitRecorderOnCompact)
+                    Text("Opens compact screens directly on the Cockpit Recorder tab without activating the map or live transcription.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 // Section 1: About
                 Section("About") {
                     LabeledContent("Version", value: appVersion)

@@ -12,11 +12,12 @@ import CoreLocation
 // MARK: - Navigation
 
 enum AppTab: String, CaseIterable, Sendable {
-    case map, flights, logbook, aircraft, settings
+    case map, recorder, flights, logbook, aircraft, settings
 
     var title: String {
         switch self {
         case .map: return "Map"
+        case .recorder: return "Recorder"
         case .flights: return "Flights"
         case .logbook: return "Logbook"
         case .aircraft: return "Aircraft"
@@ -27,6 +28,7 @@ enum AppTab: String, CaseIterable, Sendable {
     var systemImage: String {
         switch self {
         case .map: return "map"
+        case .recorder: return "waveform.circle"
         case .flights: return "airplane"
         case .logbook: return "book.closed"
         case .aircraft: return "airplane.circle"

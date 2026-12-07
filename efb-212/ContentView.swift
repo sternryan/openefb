@@ -13,6 +13,9 @@ import SwiftData
 struct ContentView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @AppStorage(AppState.preferCockpitRecorderKey) private var preferCockpitRecorderOnCompact: Bool = true
+    @State private var didSelectInitialTab: Bool = false
 
     /// Number of non-current currency statuses for tab badge display.
     @State private var currencyBadgeCount: Int = 0
@@ -27,29 +30,21 @@ struct ContentView: View {
             BetaBanner()
 
             TabView(selection: $appState.selectedTab) {
-                Tab(AppTab.map.title, systemImage: AppTab.map.systemImage, value: .map) {
-                    MapContainerView()
-                }
-
-                Tab(AppTab.flights.title, systemImage: AppTab.flights.systemImage, value: .flights) {
-                    FlightsTabView()
-                }
-
-                Tab(AppTab.logbook.title, systemImage: AppTab.logbook.systemImage, value: .logbook) {
-                    LogbookListView()
-                }
-                .badge(unconfirmedLogbookCount)
-
-                Tab(AppTab.aircraft.title, systemImage: AppTab.aircraft.systemImage, value: .aircraft) {
-                    AircraftListView()
-                }
-                .badge(currencyBadgeCount)
-
-                Tab(AppTab.settings.title, systemImage: AppTab.settings.systemImage, value: .settings) {
-                    SettingsView()
+                ForEach(AppState.orderedTabs(isCompactWidth: horizontalSizeClass == .compact), id: \.self) { tab in
+                    Tab(tab.title, systemImage: tab.systemImage, value: tab) {
+                        tabContent(for: tab)
+                    }
+                    .badge(tabBadgeCount(for: tab))
                 }
             }
             .onAppear {
+                if !didSelectInitialTab {
+                    didSelectInitialTab = true
+                    appState.selectedTab = AppState.resolveInitialTab(
+                        isCompactWidth: horizontalSizeClass == .compact,
+                        preferRecorderOnCompact: preferCockpitRecorderOnCompact
+                    )
+                }
                 updateCurrencyBadge()
                 updateLogbookBadge()
             }
@@ -60,6 +55,32 @@ struct ContentView: View {
                 updateLogbookBadge()
                 updateCurrencyBadge()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func tabContent(for tab: AppTab) -> some View {
+        switch tab {
+        case .map:
+            MapContainerView()
+        case .recorder:
+            CockpitRecorderView()
+        case .flights:
+            FlightsTabView()
+        case .logbook:
+            LogbookListView()
+        case .aircraft:
+            AircraftListView()
+        case .settings:
+            SettingsView()
+        }
+    }
+
+    private func tabBadgeCount(for tab: AppTab) -> Int {
+        switch tab {
+        case .logbook: return unconfirmedLogbookCount
+        case .aircraft: return currencyBadgeCount
+        default: return 0
         }
     }
 

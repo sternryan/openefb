@@ -267,6 +267,7 @@ struct AviationModelTests {
 
     @Test func appTabTitles() {
         #expect(AppTab.map.title == "Map")
+        #expect(AppTab.recorder.title == "Recorder")
         #expect(AppTab.flights.title == "Flights")
         #expect(AppTab.logbook.title == "Logbook")
         #expect(AppTab.aircraft.title == "Aircraft")
@@ -275,12 +276,13 @@ struct AviationModelTests {
 
     @Test func appTabSystemImages() {
         #expect(AppTab.map.systemImage == "map")
+        #expect(AppTab.recorder.systemImage == "waveform.circle")
         #expect(AppTab.flights.systemImage == "airplane")
         #expect(AppTab.settings.systemImage == "gear")
     }
 
     @Test func appTabAllCases() {
-        #expect(AppTab.allCases.count == 5)
+        #expect(AppTab.allCases.count == 6)
     }
 
     // MARK: - MapMode Tests
@@ -289,5 +291,30 @@ struct AviationModelTests {
         #expect(MapMode.northUp.rawValue == "northUp")
         #expect(MapMode.trackUp.rawValue == "trackUp")
         #expect(MapMode.allCases.count == 2)
+    }
+
+    @Test @MainActor func compactTabOrderPutsRecorderFirst() {
+        let compactOrder = AppState.orderedTabs(isCompactWidth: true)
+        #expect(compactOrder.first == .recorder)
+        #expect(compactOrder[1] == .map)
+
+        let regularOrder = AppState.orderedTabs(isCompactWidth: false)
+        #expect(regularOrder.first == .map)
+        #expect(regularOrder[1] == .recorder)
+    }
+
+    @Test @MainActor func appStateHonorsOpenEFBPreferCockpitRecorderOptOut() throws {
+        #expect(AppState.preferCockpitRecorderKey == "openefb.preferCockpitRecorder")
+        let suiteName = "openefb.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let defaultCompact = AppState(isCompactWidth: true, defaults: defaults)
+        #expect(defaultCompact.selectedTab == .recorder)
+
+        defaults.set(false, forKey: AppState.preferCockpitRecorderKey)
+        let optedOutCompact = AppState(isCompactWidth: true, defaults: defaults)
+        #expect(optedOutCompact.selectedTab == .map)
     }
 }
