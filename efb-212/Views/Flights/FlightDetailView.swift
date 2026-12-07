@@ -299,6 +299,7 @@ struct FlightDetailView: View {
                 flightID: flightRecord.id,
                 startedAt: flightRecord.startDate,
                 fallbackAudioURL: trustedAudio,
+                trustedAudioRoot: FlightBundleImporter.defaultRecordingsDirectory(),
                 ownAircraftTail: flightRecord.aircraftProfileID,
                 recordingDB: db,
                 commitCriticalSection: appState.makeQuarantineCriticalSection(),

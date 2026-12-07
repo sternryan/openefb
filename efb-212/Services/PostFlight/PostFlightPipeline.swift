@@ -213,6 +213,7 @@ nonisolated enum PostFlightPipeline {
         flightID: UUID,
         startedAt: Date,
         fallbackAudioURL: URL?,
+        trustedAudioRoot: URL? = nil,
         ownAircraftTail: String? = nil,
         pipelineID: String = "on_device",
         locale: Locale = Locale(identifier: "en-US"),
@@ -260,6 +261,7 @@ nonisolated enum PostFlightPipeline {
             return try await runOnAudioFile(
                 flightID: flightID,
                 audioURL: audioURL,
+                trustedAudioRoot: trustedAudioRoot,
                 startedAt: startedAt,
                 ownAircraftTail: ownAircraftTail,
                 pipelineID: pipelineID,
@@ -360,6 +362,7 @@ nonisolated enum PostFlightPipeline {
     static func runOnAudioFile(
         flightID: UUID,
         audioURL: URL,
+        trustedAudioRoot: URL? = nil,
         startedAt: Date,
         ownAircraftTail: String? = nil,
         pipelineID: String = "on_device",
@@ -384,6 +387,7 @@ nonisolated enum PostFlightPipeline {
         let ext = audioURL.pathExtension.isEmpty ? "wav" : audioURL.pathExtension
         let stagedAudioURL = try FlightBundleReader.stageRegularFile(
             from: audioURL,
+            trustedRoot: trustedAudioRoot,
             into: tempDir,
             fileName: "standalone-source.\(ext)"
         )

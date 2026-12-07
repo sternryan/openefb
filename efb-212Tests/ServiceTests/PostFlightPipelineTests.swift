@@ -786,6 +786,74 @@ struct PostFlightPipelineTests {
             TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain FL240", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
         ]) == 0.0)
 
+        // Comma-separated refusal & request openers preserve sentence polarity across bare runway corrections (via SpeakerMapper fallback)
+        let mappedCommaRefusalRunway = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Unable, cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedCommaRefusalRunway.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: mappedCommaRefusalRunway).readbackAccuracyScore == 0.0)
+
+        let mappedCommaRequestRunway = SpeakerMapper().applySpeakerMapping(
+            segments: [
+                TranscriptSegmentRecord(flightID: flightID, text: "Cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi"),
+                TranscriptSegmentRecord(flightID: flightID, text: "Request, cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi"),
+            ],
+            diarization: DiarizationResult(segments: [], processingDuration: 0, providerName: "Fallback", usedFallback: true)
+        )
+        #expect(mappedCommaRequestRunway.map(\.speaker) == [SpeakerRole.atc.rawValue, SpeakerRole.pilot.rawValue])
+        #expect(calc.score(segments: mappedCommaRequestRunway).readbackAccuracyScore == 0.0)
+
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Do not cross runway 28", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "taxi", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable, cross runway 27, correction, 28", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "taxi", speaker: "pilot"),
+        ]) == 100.0)
+
+        // Refusal & request context preserved across FL, squawk, heading, and altitude bare corrections
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain FL240, correction, FL250", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain FL240, correction, FL250", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable to maintain FL240, correction, 250", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain FL250", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain FL240, correction, 250", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1200", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable squawk 1201, correction, 1200", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Squawk 1200", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, squawk 1201, correction, 1200", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Turn right heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Unable turn right heading 260, correction, 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Turn right heading 270", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, turn right heading 260, correction, 270", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Request maintain 4000, correction, 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 0.0)
+        #expect(calc.calculateReadbackAccuracy(segments: [
+            TranscriptSegmentRecord(flightID: flightID, text: "Maintain 5000", confidence: 0.95, audioStartTime: 0, audioEndTime: 2, flightPhase: "climb", speaker: "atc"),
+            TranscriptSegmentRecord(flightID: flightID, text: "Roger, maintain 4000, correction, 5000", confidence: 0.95, audioStartTime: 3, audioEndTime: 5, flightPhase: "climb", speaker: "pilot"),
+        ]) == 100.0)
+
         // Response latency requires >= 3 qualifying adjacent ATC->Pilot pairs within 0...10s
         let twoPairs = [
             TranscriptSegmentRecord(flightID: flightID, text: "Contact tower", confidence: 0.9, audioStartTime: 0, audioEndTime: 2, flightPhase: "approach", speaker: "atc"),
@@ -3015,9 +3083,12 @@ struct PostFlightPipelineTests {
             }
         }
 
+        let trustedRecordingsDir = dir.appendingPathComponent("trusted-recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: trustedRecordingsDir, withIntermediateDirectories: true)
+
         for (idx, root) in [missingRoot, emptyRoot].enumerated() {
             let standaloneFlight = UUID()
-            let standaloneWAV = dir.appendingPathComponent("standalone-src-\(idx).wav")
+            let standaloneWAV = trustedRecordingsDir.appendingPathComponent("standalone-src-\(idx).wav")
             try FileManager.default.copyItem(at: originalChunk1Backup, to: standaloneWAV)
             let inspector = StandaloneInspector()
             switch PostFlightPipeline.locateSealedBundle(forFlightID: standaloneFlight, bundlesDirectory: root) {
@@ -3030,6 +3101,7 @@ struct PostFlightPipelineTests {
                 flightID: standaloneFlight,
                 startedAt: t0,
                 fallbackAudioURL: standaloneWAV,
+                trustedAudioRoot: trustedRecordingsDir,
                 recordingDB: db,
                 bundlesDirectory: root,
                 chunkTranscriber: StandaloneMutatingTranscriber(
@@ -3055,6 +3127,48 @@ struct PostFlightPipelineTests {
             #expect(storedSegs[0].flightID == standaloneFlight)
             let storedScore = try #require(try db.radioScore(forFlight: standaloneFlight))
             #expect(storedScore.flightID == standaloneFlight)
+        }
+
+        // 3b) Trusted recordings boundary: pre-staging symlink swap (outside or intra-root) & external path fail before transcription and preserve DB
+        let outsideWAV = dir.appendingPathComponent("outside-trusted-root.wav")
+        try FileManager.default.copyItem(at: originalChunk1Backup, to: outsideWAV)
+        let otherFlightWAV = trustedRecordingsDir.appendingPathComponent("other-flight.wav")
+        try FileManager.default.copyItem(at: sameLengthSwapWAV, to: otherFlightWAV)
+        let symlinkOutside = trustedRecordingsDir.appendingPathComponent("swapped-outside.wav")
+        try FileManager.default.createSymbolicLink(at: symlinkOutside, withDestinationURL: outsideWAV)
+        let symlinkCrossFlight = trustedRecordingsDir.appendingPathComponent("swapped-other-flight.wav")
+        try FileManager.default.createSymbolicLink(at: symlinkCrossFlight, withDestinationURL: otherFlightWAV)
+
+        let trustedGuardFlight = UUID()
+        let trustedSeedSeg = TranscriptSegmentRecord(flightID: trustedGuardFlight, timestamp: t0, text: "Preserved trusted guard speech", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let trustedSeedScore = RadioScoreRecord(flightID: trustedGuardFlight, pipelineID: "on_device", overallScore: 88.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "TrustedGuard")
+        try db.savePostFlightAnalysis(flightID: trustedGuardFlight, segments: [trustedSeedSeg], radioScore: trustedSeedScore)
+        let trustedRevBefore = try db.transcriptRevision(forFlight: trustedGuardFlight)
+
+        for rejectedAudio in [symlinkOutside, symlinkCrossFlight, outsideWAV] {
+            let blockedTranscriber = DynamicRecordingTranscriber(text: "Must never run on symlink or out-of-root audio")
+            do {
+                _ = try await PostFlightPipeline.runForFlight(
+                    flightID: trustedGuardFlight,
+                    startedAt: t0,
+                    fallbackAudioURL: rejectedAudio,
+                    trustedAudioRoot: trustedRecordingsDir,
+                    recordingDB: db,
+                    bundlesDirectory: emptyRoot,
+                    chunkTranscriber: blockedTranscriber,
+                    commitCriticalSection: Self.allowCommit
+                )
+                Issue.record("Expected FlightBundleError.invalidManifest for unsafe standalone audio \(rejectedAudio.lastPathComponent)")
+            } catch let error as FlightBundleError {
+                guard case .invalidManifest = error else {
+                    Issue.record("Unexpected FlightBundleError: \(error)")
+                    return
+                }
+            }
+            #expect(await blockedTranscriber.state.recordedURLs.isEmpty)
+            #expect(try db.transcriptSegments(forFlight: trustedGuardFlight).map(\.text) == ["Preserved trusted guard speech"])
+            #expect(try db.radioScore(forFlight: trustedGuardFlight)?.overallScore == 88.0)
+            #expect(try db.transcriptRevision(forFlight: trustedGuardFlight) == trustedRevBefore)
         }
     }
 
@@ -3647,10 +3761,7 @@ struct PostFlightPipelineTests {
 
             func waitForWorkerCleanup(timeout: Duration = .seconds(5)) async -> Bool {
                 let waiterID = UUID()
-                let timerTask = Task.detached { [weak self] in
-                    try? await Task.sleep(for: timeout)
-                    self?.resolveTeardownTimeout(waiterID: waiterID)
-                }
+                var timerTask: Task<Void, Never>?
                 let completed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                     let immediate: Bool? = lock.withLock {
                         if workerDone {
@@ -3661,9 +3772,16 @@ struct PostFlightPipelineTests {
                     }
                     if let immediate {
                         cont.resume(returning: immediate)
+                    } else {
+                        timerTask = Task.detached { [weak self] in
+                            if timeout > .zero {
+                                try? await Task.sleep(for: timeout)
+                            }
+                            self?.resolveTeardownTimeout(waiterID: waiterID)
+                        }
                     }
                 }
-                timerTask.cancel()
+                timerTask?.cancel()
                 return completed
             }
         }
@@ -3723,6 +3841,22 @@ struct PostFlightPipelineTests {
             Issue.record("Expected pre-resolved .timedOut from awaitOutcome()")
             return
         }
+
+        // Deterministic immediate-timeout waiter while worker is gated, followed by successful cleanup wait after worker finishes
+        let immediateCleanupBox = IndependentWatchdogBox<Bool>()
+        let immediateCleanupGate = Gate()
+        Task.detached {
+            await immediateCleanupGate.enterAndWaitRelease()
+            immediateCleanupBox.resolveWorker(.success(true))
+        }
+        await immediateCleanupGate.waitUntilEntered()
+        let immediateTimedOut = await immediateCleanupBox.waitForWorkerCleanup(timeout: .zero)
+        #expect(immediateTimedOut == false)
+        #expect(!immediateCleanupBox.isWorkerDone)
+        await immediateCleanupGate.release()
+        let immediateCleaned = await immediateCleanupBox.waitForWorkerCleanup(timeout: .seconds(2))
+        #expect(immediateCleaned == true)
+        #expect(immediateCleanupBox.isWorkerDone)
 
         let delayedFIFOPath = dir.appendingPathComponent("delayed-timeout-fifo").path
         #expect(delayedFIFOPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
@@ -3834,6 +3968,77 @@ struct PostFlightPipelineTests {
         #expect(await fifoDiscoveryTranscriber.counter.count == 0)
         #expect(try db.transcriptSegments(forFlight: fifoDiscoveryFlightID).map(\.text) == ["Preserved before FIFO discovery"])
         #expect(try db.radioScore(forFlight: fifoDiscoveryFlightID)?.overallScore == 86.0)
+
+        // 10c) Real FIFO chunk-00000000.wav inside a valid sealed matching manifest bundle fails immediately during FlightBundleReader.read, blocks fallback, and preserves DB
+        let fifoChunkFlightID = UUID()
+        let fifoChunkBundlesRoot = dir.appendingPathComponent("fifo-chunk-bundles", isDirectory: true)
+        let fifoChunkDir = fifoChunkBundlesRoot.appendingPathComponent("20261207T063100Z_FIFOCHUNK", isDirectory: true)
+        try FileManager.default.createDirectory(at: fifoChunkDir, withIntermediateDirectories: true)
+
+        let fifoChunkManifest = BundleManifestV1(
+            schemaVersion: 1,
+            flightID: fifoChunkFlightID,
+            sessionID: "20261207T063100Z_FIFOCHUNK",
+            source: .iphone,
+            startedAtUTC: BundleFormatting.utcString(from: t0),
+            endedAtUTC: BundleFormatting.utcString(from: t0.addingTimeInterval(1)),
+            timeTrusted: true,
+            hasGPS: false,
+            aircraftTail: nil,
+            sealed: true
+        )
+        let encoder = JSONEncoder()
+        try encoder.encode(BundleProtocolV1.standard).write(to: fifoChunkDir.appendingPathComponent("protocol.json"))
+        try encoder.encode(fifoChunkManifest).write(to: fifoChunkDir.appendingPathComponent("manifest.json"))
+        let fifoChunkReceipt = ChunkReceiptV1(
+            bytes: 32_044,
+            frames: 16_000,
+            sha256: String(repeating: "a", count: 64),
+            startedUTC: BundleFormatting.utcString(from: t0),
+            endedUTC: BundleFormatting.utcString(from: t0.addingTimeInterval(1)),
+            salvaged: nil
+        )
+        try encoder.encode(fifoChunkReceipt).write(to: fifoChunkDir.appendingPathComponent("chunk-00000000.wav.done.json"))
+
+        let fifoChunkPath = fifoChunkDir.appendingPathComponent("chunk-00000000.wav").path
+        #expect(fifoChunkPath.withCString { Darwin.mkfifo($0, 0o600) } == 0)
+
+        let fifoChunkSeedSeg = TranscriptSegmentRecord(flightID: fifoChunkFlightID, timestamp: t0, text: "Preserved before FIFO chunk", confidence: 0.9, audioStartTime: 0, audioEndTime: 1, flightPhase: "cruise", speaker: "pilot")
+        let fifoChunkSeedScore = RadioScoreRecord(flightID: fifoChunkFlightID, pipelineID: "on_device", overallScore: 87.0, brevityScore: nil, phraseologyScore: nil, readbackScore: nil, responseLatencyScore: nil, segmentCount: 1, pilotSegmentCount: 1, atcSegmentCount: 0, diarizationProvider: "FIFOChunkSeed")
+        try db.savePostFlightAnalysis(flightID: fifoChunkFlightID, segments: [fifoChunkSeedSeg], radioScore: fifoChunkSeedScore)
+        let fifoChunkRevBefore = try db.transcriptRevision(forFlight: fifoChunkFlightID)
+
+        let fifoChunkTranscriber = CallCounterTranscriber(text: "Must never transcribe on FIFO chunk failure")
+        let (chunkDiscoveryOutcome, _) = await runWithIndependentFIFOWatchdog(
+            fifoPath: fifoChunkPath,
+            timeout: .seconds(5)
+        ) {
+            try await PostFlightPipeline.runForFlight(
+                flightID: fifoChunkFlightID,
+                startedAt: t0,
+                fallbackAudioURL: fallbackAudioURL,
+                recordingDB: db,
+                bundlesDirectory: fifoChunkBundlesRoot,
+                chunkTranscriber: fifoChunkTranscriber,
+                commitCriticalSection: Self.allowCommit
+            )
+        }
+        switch chunkDiscoveryOutcome {
+        case .timedOut:
+            Issue.record("FIFO chunk bundle read blocked past 5-second watchdog deadline")
+        case .finished(.success):
+            Issue.record("Expected PostFlightPipelineError.bundleVerificationFailed when bundle chunk is a FIFO")
+        case .finished(.failure(let error)):
+            guard let pipeError = error as? PostFlightPipelineError,
+                  case .bundleVerificationFailed = pipeError else {
+                Issue.record("Unexpected error on FIFO chunk bundle: \(error)")
+                return
+            }
+        }
+        #expect(await fifoChunkTranscriber.counter.count == 0)
+        #expect(try db.transcriptSegments(forFlight: fifoChunkFlightID).map(\.text) == ["Preserved before FIFO chunk"])
+        #expect(try db.radioScore(forFlight: fifoChunkFlightID)?.overallScore == 87.0)
+        #expect(try db.transcriptRevision(forFlight: fifoChunkFlightID) == fifoChunkRevBefore)
 
         // 11) Deletion while the FIRST commitCriticalSection entry gate is held cannot resurrect deleted flight data
         let entryDeleteFlightID = UUID()

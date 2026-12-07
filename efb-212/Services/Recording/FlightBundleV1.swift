@@ -385,17 +385,17 @@ nonisolated struct FlightBundleReader: Sendable {
         // Load protocol.json if present; fall back to standard 16 kHz mono s16 PCM
         let protocolURL = bundleURL.appendingPathComponent("protocol.json")
         let audioProtocol: BundleProtocolV1
-        if fm.fileExists(atPath: protocolURL.path) {
-            let data = try Data(contentsOf: protocolURL)
+        do {
+            let data = try readBoundedRegularFile(at: protocolURL)
             audioProtocol = try JSONDecoder().decode(BundleProtocolV1.self, from: data)
-        } else {
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
             audioProtocol = .standard
         }
 
         // Enumerate directory items (ignoring hidden files & orphaned .part files)
         let contents = try fm.contentsOfDirectory(
             at: bundleURL,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .creationDateKey],
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey, .creationDateKey],
             options: [.skipsHiddenFiles]
         )
 
@@ -407,17 +407,16 @@ nonisolated struct FlightBundleReader: Sendable {
         var totalFrames: Int64 = 0
 
         for wavURL in wavURLs {
-            let attrs = try fm.attributesOfItem(atPath: wavURL.path)
-            let fileBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let (fileBytes, actualSHA) = try readRegularFileDigestAndSize(at: wavURL)
             let receiptURL = bundleURL.appendingPathComponent("\(wavURL.lastPathComponent).done.json")
 
-            var receipt: ChunkReceiptV1?
-            if fm.fileExists(atPath: receiptURL.path) {
-                let receiptData = try Data(contentsOf: receiptURL)
+            let receipt: ChunkReceiptV1?
+            do {
+                let receiptData = try readBoundedRegularFile(at: receiptURL)
                 receipt = try JSONDecoder().decode(ChunkReceiptV1.self, from: receiptData)
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+                receipt = nil
             }
-
-            let actualSHA = try BundleFormatting.sha256Hex(fileURL: wavURL)
             var receiptVerified = false
             if let receipt {
                 if verifyChecksums && receipt.sha256.lowercased() != actualSHA.lowercased() {
@@ -503,10 +502,9 @@ nonisolated struct FlightBundleReader: Sendable {
             if name.hasSuffix(".part") || name.contains(".tmp-") {
                 continue
             }
-            let values = try itemURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard values.isRegularFile == true else { continue }
-            let size = Int64(values.fileSize ?? 0)
-            let sha = try BundleFormatting.sha256Hex(fileURL: itemURL)
+            let values = try itemURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            let (size, sha) = try readRegularFileDigestAndSize(at: itemURL)
             inventory.append(BundleFileEntry(name: name, bytes: size, sha256: sha))
             totalBytes += size
         }
@@ -747,11 +745,58 @@ nonisolated struct FlightBundleReader: Sendable {
         }
     }
 
-    /// Copy one regular audio file into `directoryURL` via `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` + `fstat`
-    /// regular-file validation and exclusive non-symlink destination creation so transcription and diarization
-    /// operate on a stable, immutable snapshot.
+    private static func relativeSubpath(of path: String, inside rootPath: String) -> String? {
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let subpath = String(path.dropFirst(prefix.count))
+        guard !subpath.isEmpty else { return nil }
+        let components = subpath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            return nil
+        }
+        return subpath
+    }
+
+    private static func readRegularFileDigestAndSize(at url: URL) throws -> (bytes: Int64, sha256: String) {
+        let fd = url.path.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        }
+        guard fd >= 0 else {
+            throw FlightBundleError.invalidManifest("Failed to open \(url.lastPathComponent) (errno \(errno)).")
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw FlightBundleError.invalidManifest("\(url.lastPathComponent) is not a regular file.")
+        }
+
+        let flags = Darwin.fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        var totalBytes: Int64 = 0
+        while true {
+            let block = try handle.read(upToCount: 65_536) ?? Data()
+            if block.isEmpty { break }
+            totalBytes += Int64(block.count)
+            hasher.update(data: block)
+        }
+        let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (totalBytes, sha)
+    }
+
+    /// Copy one regular audio file into `directoryURL` via `openat` + `O_NOFOLLOW` + `fstat` regular-file
+    /// validation and exclusive non-symlink destination creation. When `trustedRoot` is provided, every path
+    /// component inside `trustedRoot` is walked with `O_NOFOLLOW` so symlink swaps cannot escape the root.
     static func stageRegularFile(
         from sourceURL: URL,
+        trustedRoot: URL? = nil,
         into directoryURL: URL,
         fileName: String
     ) throws -> URL {
@@ -763,12 +808,80 @@ nonisolated struct FlightBundleReader: Sendable {
             throw FlightBundleError.invalidManifest("Invalid staged audio filename '\(fileName)'.")
         }
 
-        let resolvedSource = sourceURL.resolvingSymlinksInPath()
-        let inFD = resolvedSource.path.withCString { cPath in
-            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
-        }
-        guard inFD >= 0 else {
-            throw FlightBundleError.invalidManifest("Failed to open source audio \(sourceURL.lastPathComponent) (errno \(errno)).")
+        let inFD: Int32
+        if let trustedRoot {
+            let rawRootPath = trustedRoot.standardizedFileURL.path
+            let canonicalRoot = trustedRoot.standardizedFileURL.resolvingSymlinksInPath()
+            let rawSourcePath = sourceURL.standardizedFileURL.path
+            let relSubpath: String
+            if let rel = relativeSubpath(of: rawSourcePath, inside: canonicalRoot.path) {
+                relSubpath = rel
+            } else if let rel = relativeSubpath(of: rawSourcePath, inside: rawRootPath) {
+                relSubpath = rel
+            } else {
+                throw FlightBundleError.invalidManifest(
+                    "Audio file \(sourceURL.lastPathComponent) is outside the trusted recordings directory."
+                )
+            }
+
+            let rootFD = canonicalRoot.path.withCString { cPath in
+                Darwin.open(cPath, O_RDONLY | O_DIRECTORY)
+            }
+            guard rootFD >= 0 else {
+                throw FlightBundleError.invalidManifest(
+                    "Failed to open trusted recordings directory (errno \(errno))."
+                )
+            }
+
+            let components = relSubpath.split(separator: "/").map(String.init)
+            var dirFD = rootFD
+            for component in components.dropLast() {
+                let nextFD = component.withCString { cName in
+                    Darwin.openat(dirFD, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                }
+                let openErrno = errno
+                Darwin.close(dirFD)
+                guard nextFD >= 0 else {
+                    throw FlightBundleError.invalidManifest(
+                        "Audio path component \(component) is inaccessible or a symbolic link (errno \(openErrno))."
+                    )
+                }
+                dirFD = nextFD
+            }
+
+            let leafName = components.last ?? sourceURL.lastPathComponent
+            let leafFD = leafName.withCString { cName in
+                Darwin.openat(dirFD, cName, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            }
+            let openErrno = errno
+            Darwin.close(dirFD)
+            guard leafFD >= 0 else {
+                throw FlightBundleError.invalidManifest(
+                    "Failed to open source audio \(sourceURL.lastPathComponent) without following symlinks (errno \(openErrno))."
+                )
+            }
+            inFD = leafFD
+        } else {
+            let parentURL = sourceURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            let parentFD = parentURL.path.withCString { cPath in
+                Darwin.open(cPath, O_RDONLY | O_DIRECTORY)
+            }
+            guard parentFD >= 0 else {
+                throw FlightBundleError.invalidManifest(
+                    "Failed to open parent directory for \(sourceURL.lastPathComponent) (errno \(errno))."
+                )
+            }
+            let leafFD = sourceURL.lastPathComponent.withCString { cName in
+                Darwin.openat(parentFD, cName, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            }
+            let openErrno = errno
+            Darwin.close(parentFD)
+            guard leafFD >= 0 else {
+                throw FlightBundleError.invalidManifest(
+                    "Failed to open source audio \(sourceURL.lastPathComponent) without following symlinks (errno \(openErrno))."
+                )
+            }
+            inFD = leafFD
         }
 
         var st = Darwin.stat()
@@ -1038,8 +1151,15 @@ nonisolated struct FlightBundleReader: Sendable {
     }
 
     private static func readJSONL<T: Decodable>(at url: URL) throws -> [T] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let content = try String(contentsOf: url, encoding: .utf8)
+        let rawData: Data
+        do {
+            rawData = try readBoundedRegularFile(at: url, maxBytes: 64 * 1024 * 1024)
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return []
+        }
+        guard let content = String(data: rawData, encoding: .utf8) else {
+            throw FlightBundleError.invalidManifest("\(url.lastPathComponent) is not valid UTF-8.")
+        }
         var items: [T] = []
         for line in content.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
