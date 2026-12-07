@@ -63,6 +63,9 @@ extension SchemaV1 {
         /// Free-text pilot notes about this flight.
         var notes: String?
 
+        /// Import transaction UUID persisted atomically with SwiftData commit for crash recovery.
+        var importTransactionID: String?
+
         /// Date this record was created.
         var createdAt: Date = Date()
 

@@ -13,6 +13,7 @@ import SwiftUI
 import SwiftData
 
 struct FlightHistoryListView: View {
+    @Environment(AppState.self) private var appState
     @Query(sort: \SchemaV1.FlightRecord.startDate, order: .reverse)
     private var flightRecords: [SchemaV1.FlightRecord]
 
@@ -23,8 +24,38 @@ struct FlightHistoryListView: View {
         return f
     }()
 
+    @State private var isPresentingSyncSheet: Bool = false
+
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if !appState.hasCompletedInitialImportRecoveryScan {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("Verifying flight recovery state…")
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.blue)
+                .accessibilityIdentifier("importRecoveryCheckingBanner")
+            } else if let recoveryError = appState.importRecoveryError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.white)
+                    Text("Import recovery issue: \(recoveryError)")
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.red)
+                .accessibilityIdentifier("importRecoveryErrorBanner")
+            }
+
             if flightRecords.isEmpty {
                 emptyState
             } else {
@@ -32,6 +63,19 @@ struct FlightHistoryListView: View {
             }
         }
         .navigationTitle("Flight History")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    isPresentingSyncSheet = true
+                } label: {
+                    Label("Sync from Recorder", systemImage: "iphone.and.arrow.forward")
+                }
+                .disabled(!appState.hasCompletedInitialImportRecoveryScan || appState.requiresGlobalFlightQuarantine)
+            }
+        }
+        .sheet(isPresented: $isPresentingSyncSheet) {
+            RecorderSyncSheet()
+        }
     }
 
     // MARK: - Flight List
@@ -40,10 +84,26 @@ struct FlightHistoryListView: View {
     private var flightList: some View {
         List {
             ForEach(flightRecords) { record in
-                NavigationLink {
-                    FlightDetailView(flightRecord: record)
-                } label: {
-                    FlightHistoryRow(record: record)
+                if appState.isFlightQuarantined(record.id) {
+                    HStack {
+                        FlightHistoryRow(record: record)
+                        if !appState.hasCompletedInitialImportRecoveryScan {
+                            Label("Checking…", systemImage: "clock")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Label("Recovery Required", systemImage: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .accessibilityIdentifier("quarantinedFlightRow_\(record.id.uuidString)")
+                } else {
+                    NavigationLink {
+                        FlightDetailView(flightRecord: record)
+                    } label: {
+                        FlightHistoryRow(record: record)
+                    }
                 }
             }
         }

@@ -22,6 +22,7 @@ struct ContentView: View {
 
     /// Number of unconfirmed logbook entries for tab badge display.
     @State private var unconfirmedLogbookCount: Int = 0
+    @State private var importAlertMessage: String?
 
     var body: some View {
         @Bindable var appState = appState
@@ -36,6 +37,9 @@ struct ContentView: View {
                     }
                     .badge(tabBadgeCount(for: tab))
                 }
+            }
+            .task {
+                _ = await appState.runStartupRecoveryIfNeeded(modelContainer: modelContext.container)
             }
             .onAppear {
                 if !didSelectInitialTab {
@@ -55,6 +59,34 @@ struct ContentView: View {
                 updateLogbookBadge()
                 updateCurrencyBadge()
             }
+            .onOpenURL { url in
+                guard url.pathExtension.lowercased() == "openefb" else { return }
+                Task {
+                    await importIncomingOpenEFBPackage(url)
+                }
+            }
+            .alert("Flight Bundle Import", isPresented: Binding(
+                get: { importAlertMessage != nil },
+                set: { if !$0 { importAlertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { importAlertMessage = nil }
+            } message: {
+                Text(importAlertMessage ?? "")
+            }
+        }
+    }
+
+    private func importIncomingOpenEFBPackage(_ url: URL) async {
+        do {
+            let result = try await FlightBundleImporter.importIncomingPackage(
+                from: url,
+                modelContext: modelContext,
+                appState: appState
+            )
+            appState.selectedTab = .flights
+            importAlertMessage = "Imported flight \(result.sessionID) (\(result.trackPointCount) track points)."
+        } catch {
+            importAlertMessage = "Failed to import flight bundle: \(error.localizedDescription)"
         }
     }
 

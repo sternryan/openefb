@@ -11,6 +11,7 @@ import SwiftUI
 
 struct CockpitRecorderView: View {
     @State private var controller = CockpitRecorderController()
+    @State private var isPresentingShareSheet: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -26,6 +27,18 @@ struct CockpitRecorderView: View {
                 .padding()
             }
             .navigationTitle("Cockpit Recorder")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        isPresentingShareSheet = true
+                    } label: {
+                        Label("Share to iPad", systemImage: "ipad.and.arrow.forward")
+                    }
+                }
+            }
+            .sheet(isPresented: $isPresentingShareSheet) {
+                ShareRecorderHostSheet(bundles: controller.savedBundles)
+            }
             .task {
                 await controller.onAppear()
             }

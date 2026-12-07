@@ -11,5 +11,49 @@
 	<string>OpenEFB records cockpit audio during flights for transcription and debrief.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OpenEFB transcribes cockpit audio in real-time to create flight transcripts.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>OpenEFB discovers and transfers flight recording bundles directly between your iPhone and iPad over peer-to-peer Wi-Fi.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_openefb-rec._tcp</string>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.openefb.bundle</string>
+			<key>UTTypeDescription</key>
+			<string>OpenEFB Flight Recording Bundle</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.package</string>
+				<string>public.directory</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>openefb</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>OpenEFB Flight Recording Bundle</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSTypeIsPackage</key>
+			<true/>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.openefb.bundle</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

@@ -53,6 +53,7 @@ extension AudioRecorder: CockpitAudioCapturePort {
 
 nonisolated struct SavedBundleSummary: Identifiable, Sendable, Equatable {
     var id: String { sessionID }
+    let flightID: UUID
     let sessionID: String
     let bundleURL: URL
     let source: BundleSource
@@ -232,6 +233,7 @@ final class CockpitRecorderController {
             if let loaded = try? FlightBundleReader.read(bundleURL: dir, verifyChecksums: false) {
                 summaries.append(
                     SavedBundleSummary(
+                        flightID: loaded.manifest.flightID,
                         sessionID: loaded.manifest.sessionID,
                         bundleURL: dir,
                         source: loaded.manifest.source,

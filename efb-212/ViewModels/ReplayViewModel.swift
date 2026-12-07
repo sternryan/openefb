@@ -42,8 +42,39 @@ final class ReplayViewModel {
 
     // MARK: - Methods
 
+    /// Resolve stored audio path and require the canonical target to be a regular file inside
+    /// the app-owned recordings root, rejecting symlink escapes and external paths.
+    nonisolated static func resolveTrustedAudioURL(
+        storedPath: String?,
+        recordingsRoot: URL? = nil,
+        appSupportRoot: URL? = nil
+    ) -> URL? {
+        guard let storedPath, !storedPath.isEmpty else { return nil }
+        let fm = FileManager.default
+        let resolvedAppSupport = appSupportRoot ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let rawRecordingsRoot = recordingsRoot ?? FlightBundleImporter.defaultRecordingsDirectory()
+        let canonicalRoot = rawRecordingsRoot.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+
+        let candidateURL: URL
+        if storedPath.hasPrefix("/") {
+            candidateURL = URL(fileURLWithPath: storedPath)
+        } else if let resolvedAppSupport {
+            candidateURL = resolvedAppSupport.appendingPathComponent(storedPath)
+        } else {
+            return nil
+        }
+
+        guard fm.fileExists(atPath: candidateURL.path) else { return nil }
+        let canonicalTarget = candidateURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonicalTarget.path.hasPrefix(rootPrefix) else { return nil }
+        let values = try? canonicalTarget.resourceValues(forKeys: [.isRegularFileKey])
+        guard values?.isRegularFile == true else { return nil }
+        return canonicalTarget
+    }
+
     /// Load flight data from RecordingDatabase and optional audio file.
-    /// Resolves audioFileURL relative path under Application Support/efb-212/.
+    /// Resolves audioFileURL relative or legacy paths strictly within Application Support/efb-212/recordings/.
     func loadFlight(flightRecord: SchemaV1.FlightRecord, appState: AppState) {
         isLoading = true
         loadError = nil
@@ -54,19 +85,7 @@ final class ReplayViewModel {
             return
         }
 
-        // Resolve audio URL from relative path stored in FlightRecord
-        var audioURL: URL?
-        if let relativePath = flightRecord.audioFileURL, !relativePath.isEmpty {
-            let appSupport = FileManager.default.urls(
-                for: .applicationSupportDirectory, in: .userDomainMask
-            ).first
-            if let appSupport = appSupport {
-                let fullURL = appSupport.appendingPathComponent(relativePath)
-                if FileManager.default.fileExists(atPath: fullURL.path) {
-                    audioURL = fullURL
-                }
-            }
-        }
+        let audioURL = Self.resolveTrustedAudioURL(storedPath: flightRecord.audioFileURL)
 
         do {
             try replayEngine.loadFlight(

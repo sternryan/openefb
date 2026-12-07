@@ -118,6 +118,32 @@ struct PhaseMarkerRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     }
 }
 
+// MARK: - Bundle Event Record
+
+nonisolated struct BundleEventDBRecord: Codable, FetchableRecord, PersistableRecord, Sendable, Equatable {
+    static let databaseTableName = "bundle_events"
+
+    let id: UUID
+    let flightID: UUID
+    let timestamp: Date
+    let eventType: String
+    let detail: String
+
+    init(
+        id: UUID = UUID(),
+        flightID: UUID,
+        timestamp: Date = Date(),
+        eventType: String,
+        detail: String
+    ) {
+        self.id = id
+        self.flightID = flightID
+        self.timestamp = timestamp
+        self.eventType = eventType
+        self.detail = detail
+    }
+}
+
 // MARK: - Recording Database
 
 final class RecordingDatabase: @unchecked Sendable {
@@ -216,6 +242,19 @@ final class RecordingDatabase: @unchecked Sendable {
                 )
                 """)
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_debrief_results_flight ON debrief_results(flightID)")
+        }
+        // v3: Add bundle_events table for imported bundle audit telemetry (power, routes, interruptions)
+        migrator.registerMigration("v3_bundle_events") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS bundle_events (
+                    id TEXT PRIMARY KEY,
+                    flightID TEXT NOT NULL,
+                    timestamp REAL NOT NULL,
+                    eventType TEXT NOT NULL,
+                    detail TEXT NOT NULL
+                )
+                """)
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_bundle_events_flight ON bundle_events(flightID)")
         }
         try migrator.migrate(dbPool)
     }
@@ -339,12 +378,71 @@ final class RecordingDatabase: @unchecked Sendable {
 
     // MARK: - Deletion
 
-    /// Delete all recording data for a specific flight (track points, transcripts, phase markers).
+    // MARK: - Bundle Event & Idempotent Import CRUD
+
+    nonisolated func bundleEvents(forFlight flightID: UUID) throws -> [BundleEventDBRecord] {
+        try dbPool.read { db in
+            try BundleEventDBRecord
+                .filter(Column("flightID") == flightID)
+                .order(Column("timestamp"))
+                .fetchAll(db)
+        }
+    }
+
+    nonisolated enum RecordingDatabaseError: LocalizedError, Sendable, Equatable {
+        case flightIDMismatch(expected: UUID, actual: UUID, table: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .flightIDMismatch(let expected, let actual, let table):
+                return "Refused to write \(table) row for flight \(actual) into flight \(expected)."
+            }
+        }
+    }
+
+    /// Atomically replace imported bundle telemetry rows for a flight (idempotent re-import).
+    nonisolated func replaceFlightBundleData(
+        flightID: UUID,
+        trackPoints: [TrackPointRecord],
+        phaseMarkers: [PhaseMarkerRecord],
+        events: [BundleEventDBRecord]
+    ) throws {
+        for point in trackPoints where point.flightID != flightID {
+            throw RecordingDatabaseError.flightIDMismatch(expected: flightID, actual: point.flightID, table: "track_points")
+        }
+        for marker in phaseMarkers where marker.flightID != flightID {
+            throw RecordingDatabaseError.flightIDMismatch(expected: flightID, actual: marker.flightID, table: "phase_markers")
+        }
+        for event in events where event.flightID != flightID {
+            throw RecordingDatabaseError.flightIDMismatch(expected: flightID, actual: event.flightID, table: "bundle_events")
+        }
+
+        try dbPool.write { db in
+            try db.execute(sql: "DELETE FROM track_points WHERE flightID = ?", arguments: [flightID])
+            try db.execute(sql: "DELETE FROM phase_markers WHERE flightID = ?", arguments: [flightID])
+            try db.execute(sql: "DELETE FROM bundle_events WHERE flightID = ?", arguments: [flightID])
+
+            for point in trackPoints {
+                try point.insert(db)
+            }
+            for marker in phaseMarkers {
+                try marker.insert(db)
+            }
+            for event in events {
+                try event.insert(db)
+            }
+        }
+    }
+
+    // MARK: - Deletion
+
+    /// Delete all recording data for a specific flight (track points, transcripts, phase markers, bundle events).
     nonisolated func deleteFlightData(flightID: UUID) throws {
         try dbPool.write { db in
             try db.execute(sql: "DELETE FROM track_points WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM transcript_segments WHERE flightID = ?", arguments: [flightID])
             try db.execute(sql: "DELETE FROM phase_markers WHERE flightID = ?", arguments: [flightID])
+            try db.execute(sql: "DELETE FROM bundle_events WHERE flightID = ?", arguments: [flightID])
         }
     }
 }
